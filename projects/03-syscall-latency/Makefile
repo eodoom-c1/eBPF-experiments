@@ -24,7 +24,7 @@ $(OUTPUT)/vmlinux.h: $(VMLINUX_BTF) | $(OUTPUT)
 $(OUTPUT)/syscall_latency.bpf.o: syscall_latency.bpf.c syscall_latency.h $(OUTPUT)/vmlinux.h | $(OUTPUT)
 	$(PKG_CONFIG) --exists libbpf
 	$(CLANG) -g -O2 -std=gnu11 -target bpf -Wall -Wextra -Werror \
-		$(LIBBPF_CFLAGS) -I$(OUTPUT) -idirafter /usr/include/$(MULTIARCH) \
+		$(LIBBPF_CFLAGS) -isystem $(OUTPUT) -idirafter /usr/include/$(MULTIARCH) \
 		-c $< -o $@
 
 $(OUTPUT)/syscall_latency.skel.h: $(OUTPUT)/syscall_latency.bpf.o
