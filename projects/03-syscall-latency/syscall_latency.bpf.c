@@ -90,8 +90,8 @@ static __always_inline __u32 latency_bucket(__u64 elapsed_ns)
 
     // Right-shifting divides by two. Repeating until at most one remains
     // computes the base-two logarithm without floating-point operations.
-    // Unrolling gives the verifier a fixed upper bound of 31 steps.
-#pragma unroll
+    // The verifier can prove the fixed upper bound of 31 iterations without
+    // requiring the compiler to unroll the loop (supported since Linux 5.3).
     for (int step = 0; step < LATENCY_BUCKETS - 1; step++)
     {
         if (microseconds <= 1)
