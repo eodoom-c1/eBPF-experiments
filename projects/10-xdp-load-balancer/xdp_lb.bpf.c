@@ -177,6 +177,8 @@ static __always_inline int forward_packet(struct ethhdr *ethernet, struct iphdr 
     {
         return record_result(RESULT_CONFIG_ERROR, bytes, XDP_ABORTED);
     }
+    // Read immutable configuration before a helper forces an index stack reload.
+    struct lb_backend backend = configuration.backends[flow.backend];
     if (!same_mac(flow.client_mac, ethernet->h_source))
     {
         return record_result(RESULT_MISMATCH, bytes, XDP_DROP);
@@ -190,7 +192,6 @@ static __always_inline int forward_packet(struct ethhdr *ethernet, struct iphdr 
     {
         return record_result(RESULT_DOWN, bytes, XDP_DROP);
     }
-    struct lb_backend backend = configuration.backends[flow.backend];
     rewrite_packet(ip, udp, backend.ipv4, 0);
     __builtin_memcpy(ethernet->h_source, backend.interface.mac, ETH_ALEN);
     __builtin_memcpy(ethernet->h_dest, backend.destination_mac, ETH_ALEN);
@@ -201,6 +202,12 @@ static __always_inline int forward_packet(struct ethhdr *ethernet, struct iphdr 
 static __always_inline int return_packet(struct ethhdr *ethernet, struct iphdr *ip,
                                          struct udphdr *udp, __u32 backend_id, __u64 bytes)
 {
+    if (backend_id >= LB_BACKENDS)
+    {
+        return record_result(RESULT_CONFIG_ERROR, bytes, XDP_ABORTED);
+    }
+    // Keep this checked array access ahead of the flow/state lookup helpers.
+    struct lb_backend backend = configuration.backends[backend_id];
     struct lb_flow_key key = {.client_ipv4 = ip->daddr, .client_port = udp->dest};
     struct lb_flow *stored = bpf_map_lookup_elem(&flows, &key);
     if (stored == NULL)
@@ -208,7 +215,6 @@ static __always_inline int return_packet(struct ethhdr *ethernet, struct iphdr *
         return record_result(RESULT_NO_FLOW, bytes, XDP_DROP);
     }
     struct lb_flow flow = *stored;
-    struct lb_backend backend = configuration.backends[backend_id];
     if (flow.backend != backend_id || !same_mac(ethernet->h_source, backend.destination_mac))
     {
         return record_result(RESULT_MISMATCH, bytes, XDP_DROP);
