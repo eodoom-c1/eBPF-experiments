@@ -29,7 +29,7 @@ Do not install Docker if it is already present; its installation is outside this
 ```bash
 cd /home/ericodoom/eBPF-experiments/projects/10-xdp-load-balancer
 sudo apt update
-sudo apt install python3 iproute2 util-linux kmod
+sudo apt install python3 iproute2 kmod
 sudo modprobe ip_vs
 sudo modprobe ip_vs_rr
 sudo docker --host unix:///var/run/docker.sock build \
@@ -144,8 +144,10 @@ normal `quit`/signal shutdown and final counters.
 
 Containers drop all capabilities except NET_ADMIN for owned network setup; the
 LB additionally gets BPF and unconfined seccomp to load BPF. It is not a
-`--privileged` container. RPS writes use a short-lived private mount namespace
-with a namespace-correct sysfs mount; Docker's `/sys` stays read-only.
+`--privileged` container. RPS is configured only on the newly created veth queues
+while they are still in the host namespace, then read back and verified after
+the devices move into their containers. No sysfs mount/remount is needed;
+host mount options are unchanged and Docker's `/sys` stays read-only.
 These are trusted lab programs, not a way to run untrusted images safely.
 
 ## Reading the results

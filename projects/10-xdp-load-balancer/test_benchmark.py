@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 """<summary>Focused tests for benchmark accounting; no Docker, traffic or BPF execution.</summary>"""
 
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from benchmark import COUNT_FIELDS, aggregate, cpu_cost, cpu_mask, cpu_roles, qualify, quantile, udp_stats
+from benchmark import (
+    COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, qualify, quantile, udp_stats,
+)
 
 
 def worker(histogram, sent=None, **changes):
@@ -113,6 +120,42 @@ class BenchmarkTests(unittest.TestCase):
                          {"InDatagrams": 90, "RcvbufErrors": 2})
         with self.assertRaises(RuntimeError):
             udp_stats("Udp: InDatagrams RcvbufErrors\nUdp: 90\n")
+
+    def test_setup_writes_both_rps_masks_before_moving_the_veth_pair(self):
+        """<summary>Avoid Docker's read-only sysfs by configuring owned queues before namespace migration.</summary>"""
+        events = []
+        original_write = Path.write_text
+
+        def fake_write(path, text, *arguments, **keywords):
+            """<summary>Intercept only queue writes; retain ordinary temporary artifact persistence.</summary>"""
+            if path.name == "rps_cpus":
+                events.append(("rps", str(path), text.strip()))
+                return len(text)
+            return original_write(path, text, *arguments, **keywords)
+
+        def fake_run(arguments):
+            """<summary>Simulate container creation and stop at the first network-namespace move.</summary>"""
+            if arguments[:len(DOCKER) + 1] == DOCKER + ["run"]:
+                return arguments[arguments.index("--name") + 1].rsplit("-", 1)[1]
+            if arguments[:len(DOCKER) + 1] == DOCKER + ["inspect"]:
+                return json.dumps([{"Id": arguments[-1], "State": {"Pid": 123, "Running": True}}])
+            if arguments[:3] == ["ip", "link", "add"]:
+                return ""
+            if arguments[:3] == ["ip", "link", "set"] and "netns" in arguments:
+                events.append(("move", arguments, None))
+                raise RuntimeError("stop at first namespace move")
+            raise AssertionError(f"Unexpected setup command: {arguments}")
+
+        with tempfile.TemporaryDirectory() as output:
+            directory = Path(output)
+            (directory / "image-runtime.json").write_text("{}\n", encoding="utf-8")
+            trial = Trial(SimpleNamespace(image="test-image"), "ipvs", directory / "trial", [0, 1])
+            with patch("benchmark.run", side_effect=fake_run), patch.object(Path, "write_text", fake_write):
+                with self.assertRaisesRegex(RuntimeError, "stop at first namespace move"):
+                    trial.setup()
+        self.assertEqual([event[0] for event in events], ["rps", "rps", "move"])
+        self.assertEqual([event[2] for event in events[:2]], ["2", "1"])
+        self.assertNotEqual(events[0][1], events[1][1])
 
 
 if __name__ == "__main__":

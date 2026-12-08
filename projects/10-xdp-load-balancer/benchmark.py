@@ -247,6 +247,11 @@ class Trial:
                 raise RuntimeError(f"Temporary veth name already exists: {temporary}")
             run(["ip", "link", "add", temporary, "address", mac, "alias", f"p10-bench:{self.token}",
                  "type", "veth", "peer", "name", temporary + "p"])
+            # Configure the owned queues before Docker's read-only sysfs view
+            # applies. Namespace moves preserve these queues and their RPS maps.
+            for device, rx_cpus in ((temporary, roles["lb"]), (temporary + "p", roles[role])):
+                Path(f"/sys/class/net/{device}/queues/rx-0/rps_cpus").write_text(
+                    cpu_mask(rx_cpus) + "\n", encoding="ascii")
             run(["ip", "link", "set", temporary + "p", "netns",
                  str(self.containers[role]["State"]["Pid"])])
             run(["ip", "link", "set", temporary, "netns",
@@ -263,14 +268,7 @@ class Trial:
                 self.execute(target, "ip", "address", "add", address, "dev", device)
                 self.execute(target, "ip", "link", "set", "lo", "up")
                 self.execute(target, "ip", "link", "set", device, "up")
-                # sysfs is namespace-tagged at mount time. Mount it only in a
-                # short-lived private mount namespace, not read-write in Docker.
                 mask = cpu_mask(rx_cpus)
-                run(["nsenter", "--target", str(self.containers[target]["State"]["Pid"]), "--net",
-                     "unshare", "--mount", "--propagation", "private", "sh", "-ec",
-                     'mount -t sysfs sysfs /sys; printf "%s" "$1" > '
-                     '"/sys/class/net/$2/queues/rx-0/rps_cpus"',
-                     "sh", mask, device])
                 actual = self.execute(target, "cat", f"/sys/class/net/{device}/queues/rx-0/rps_cpus").strip()
                 if int(actual.replace(",", ""), 16) != int(mask.replace(",", ""), 16):
                     raise RuntimeError(f"RPS mask did not stick on {target}/{device}")
@@ -487,7 +485,7 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0 or Path("/.dockerenv").exists():
         raise RuntimeError("Run with sudo on the specter Linux VM itself, not inside a container")
-    for executable in ("docker", "ip", "nsenter", "unshare", "mount"):
+    for executable in ("docker", "ip"):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Missing host command: {executable}")
     if args.action == "cleanup":
