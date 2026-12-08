@@ -1,0 +1,5 @@
+/build/
+/profiles/
+/profile.json
+/profile.json.tmp.*
+/__pycache__/
