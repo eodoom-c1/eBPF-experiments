@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""<summary>Compare container-backed IPVS/NAT and generic XDP on one Linux VM.</summary>"""
+"""<summary>Compare container-backed IPVS/NAT, generic XDP, and native veth XDP on one Linux VM.</summary>"""
 
 import argparse
 from collections import Counter
@@ -23,6 +23,7 @@ from lab import MARKER, PORTS, disable_offloads
 ROOT = Path(__file__).resolve().parent
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 LABEL = "ebpf.project10.benchmark"
+MODES = ("ipvs", "xdp-native", "xdp")
 COUNT_FIELDS = (
     "sent", "received", "duplicates", "invalid",
     "tx_drops", "missed_schedule", "rtt_sum_ns", "rtt_overflow",
@@ -243,7 +244,7 @@ class Trial:
         self.containers = {}
         self.processes = []
         self.files = []
-        self.loader = None
+        self.loaders = []
         directory.mkdir()
         save(directory / "resources.json", {"token": self.token, "label": LABEL})
 
@@ -280,10 +281,11 @@ class Trial:
                 "--label", f"{LABEL}={self.token}", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
                 "--cpuset-cpus", ",".join(map(str, cpus)), "--ulimit", "nofile=4096:4096",
             ]
+            if role == "lb" or self.mode == "xdp-native":
+                command += ["--cap-add", "BPF", "--security-opt", "seccomp=unconfined"]
             if role == "lb":
                 # The verifier requires PERFMON for packet-pointer subtraction.
-                command += ["--cap-add", "BPF", "--cap-add", "PERFMON",
-                            "--security-opt", "seccomp=unconfined",
+                command += ["--cap-add", "PERFMON",
                             "--sysctl", f"net.ipv4.ip_forward={int(self.mode == 'ipvs')}"]
             command += [self.args.image]
             if role in ("a", "b"):
@@ -312,7 +314,9 @@ class Trial:
             if Path(f"/sys/class/net/{temporary}").exists() or Path(f"/sys/class/net/{temporary}p").exists():
                 raise RuntimeError(f"Temporary veth name already exists: {temporary}")
             run(["ip", "link", "add", temporary, "address", mac, "alias", f"p10-bench:{self.token}",
-                 "type", "veth", "peer", "name", temporary + "p"])
+                 "numrxqueues", "1", "numtxqueues", "1",
+                 "type", "veth", "peer", "name", temporary + "p",
+                 "numrxqueues", "1", "numtxqueues", "1"])
             # Configure the owned queues before Docker's read-only sysfs view
             # applies. Namespace moves preserve these queues and their RPS maps.
             for device, rx_cpus in ((temporary, roles["lb"]), (temporary + "p", roles[role])):
@@ -359,7 +363,16 @@ class Trial:
                 self.execute("lb", "ipvsadm", "-a", "-u", "198.18.0.100:9090",
                              "-r", address, "-m")
         else:
-            self.loader, _ = self.spawn("lb", "lb", ["xdp_lb", "--benchmark"])
+            if self.mode == "xdp-native":
+                for role in ("generator", "a", "b"):
+                    name = f"xdp-pass-{role}"
+                    process, _ = self.spawn(role, name, [
+                        "xdp_lb", "--benchmark", "--native", "--endpoint", role,
+                    ])
+                    self.loaders.append((name, process))
+            process, _ = self.spawn("lb", "lb", ["xdp_lb", "--benchmark"] +
+                                    (["--native"] if self.mode == "xdp-native" else []))
+            self.loaders.append(("lb", process))
         # Serial priming gives IPVS round-robin a deterministic consecutive-port
         # order before multiple generator workers touch those same tuples.
         self.execute("generator", "taskset", "-c", str(roles["generator"][0]), "bench_io", "prime",
@@ -409,15 +422,16 @@ class Trial:
     def close(self):
         """<summary>Ask the owned XDP loader to detach, then clean only this trial even on failure.</summary>"""
         errors = []
-        if self.loader is not None:
+        # Stop forwarding before removing the receive programs it redirects to.
+        for name, process in reversed(self.loaders):
             try:
-                if self.loader.poll() is None:
-                    self.loader.stdin.write("quit\n")
-                    self.loader.stdin.flush()
-                if self.loader.wait(timeout=10) != 0:
-                    errors.append("XDP loader failed; inspect lb.log")
+                if process.poll() is None:
+                    process.stdin.write("quit\n")
+                    process.stdin.flush()
+                if process.wait(timeout=10) != 0:
+                    errors.append(f"XDP loader failed; inspect {name}.log")
             except (OSError, subprocess.TimeoutExpired) as error:
-                errors.append(f"XDP shutdown failed: {error}")
+                errors.append(f"XDP shutdown failed for {name}: {error}")
         for role in ("a", "b"):
             if role not in self.containers:
                 continue
@@ -473,7 +487,9 @@ def qualify(result, cpus, rate):
         flags.append("no completed requests")
     for cpu in sorted(set(roles["generator"] + roles["a"] + roles["b"])):
         if result["cpu"]["per_cpu"][f"cpu{cpu}"]["busy_pct"] >= 95:
-            flags.append(f"generator/backend CPU {cpu} >=95% busy; possible non-LB bottleneck")
+            detail = ("endpoint/native-XDP work not separable" if result.get("mode") == "xdp-native"
+                      else "possible non-LB bottleneck")
+            flags.append(f"generator/backend CPU {cpu} >=95% busy; {detail}")
     for cpu in cpus:
         if result["cpu"]["per_cpu"][f"cpu{cpu}"]["steal_pct"] >= 1:
             flags.append(f"CPU {cpu} steal >=1%; virtualization noise")
@@ -486,7 +502,8 @@ def qualify(result, cpus, rate):
         result["cpu"]["selected_busy_s"] * 1_000_000 / received if received else None)
     for label, name in (("lb", f"cpu{roles['lb'][0]}"), ("vm", "cpu")):
         result["cpu"][f"{label}_core_s_per_million_completed"] = (
-            result["cpu"]["per_cpu"][name]["busy_s"] * 1_000_000 / received if received else None)
+            result["cpu"]["per_cpu"][name]["busy_s"] * 1_000_000 / received
+            if received and not (label == "lb" and result.get("mode") == "xdp-native") else None)
     return flags
 
 
@@ -497,9 +514,9 @@ def write_summary(output, results, arguments):
               "core_s_per_million_completed", "lb_core_s_per_million_completed",
               "vm_core_s_per_million_completed", "flagged_trials")
     rows = []
-    passing = {"ipvs": [], "xdp": []}
+    passing = {mode: [] for mode in arguments.modes}
     for rate in arguments.rates:
-        for mode in ("ipvs", "xdp"):
+        for mode in arguments.modes:
             group = [item for item in results if item["rate"] == rate and item["mode"] == mode]
             row = {"rate": rate, "mode": mode, "trials": len(group),
                    "flagged_trials": sum(bool(item["flags"]) for item in group)}
@@ -522,11 +539,11 @@ def write_summary(output, results, arguments):
         "highest_tested_qualifying_rps": {mode: max(rates) if rates else None for mode, rates in passing.items()},
     })
     print("\nMedians across repeats (RTTs are exclusive upper bounds; '-' means unavailable/>=1s):")
-    print("REQUESTED  MODE    DELIVERED/s   LOSS%   P99us    SELECTED CORE-s/Million   FLAGGED")
+    print("REQUESTED  MODE        DELIVERED/s   LOSS%   P99us    SELECTED CORE-s/Million   FLAGGED")
     for row in rows:
         loss = f"{row['loss_pct']:.3f}" if row["loss_pct"] is not None else "-"
         cost = f"{row['core_s_per_million_completed']:.3f}" if row["core_s_per_million_completed"] is not None else "-"
-        print(f"{row['rate']:<10} {row['mode']:<7} {row['delivered_rps']:<13.0f} "
+        print(f"{row['rate']:<10} {row['mode']:<11} {row['delivered_rps']:<13.0f} "
               f"{loss:<7} {str(row['p99_upper_us'] or '-'):<8} {cost:<16} {row['flagged_trials']}")
     print("Flags are in trial.json. Flagged rows do not establish an LB-only performance difference.")
 
@@ -543,6 +560,8 @@ def main():
     experiment = actions.add_parser("run")
     experiment.add_argument("--image", default="p10-benchmark:local")
     experiment.add_argument("--output", type=Path)
+    experiment.add_argument("--modes", default="ipvs,xdp",
+                            help="Comma-separated ipvs,xdp-native,xdp (xdp is legacy generic/SKB mode)")
     experiment.add_argument(
         "--cpus", help="2..11 CPU IDs: with 2, endpoints share the first and LB uses the second; "
         "with 3, generator/LB/shared backends; with 4+, last three are LB/A/B")
@@ -572,6 +591,9 @@ def main():
     allowed = sorted(os.sched_getaffinity(0))
     cpus = [int(value) for value in args.cpus.split(",")] if args.cpus else allowed[:5]
     args.rates = [int(value) for value in args.rates.split(",")]
+    args.modes = args.modes.split(",")
+    if not args.modes or len(set(args.modes)) != len(args.modes) or not set(args.modes) <= set(MODES):
+        raise ValueError(f"--modes requires distinct choices from {','.join(MODES)}")
     if (not 2 <= len(cpus) <= 11 or len(cpus) != len(set(cpus))
             or not set(cpus) <= set(allowed)):
         raise ValueError(
@@ -616,14 +638,18 @@ def main():
             name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in sources},
     }
     save(output / "manifest.json", manifest)
-    print(f"Results: {output}\nCPUs: {manifest['roles']}", flush=True)
+    print(f"Results: {output}\nCPUs: {manifest['roles']}\nModes: {', '.join(args.modes)}", flush=True)
+    if "xdp-native" in args.modes:
+        print("Native veth XDP runs before RPS: LB-only CPU cost is unavailable. "
+              "Compare selected/whole-VM CPU costs; per-CPU samples remain available.", flush=True)
     if len(cpus) < 4:
         print("Shared endpoint placement: generator/backend CPU costs are not fully separable. "
               "Endpoint saturation is flagged; throughput is not isolated LB capacity.", flush=True)
     results = []
     for repetition in range(args.repeats):
         for rate in args.rates:
-            modes = ("ipvs", "xdp") if repetition % 2 == 0 else ("xdp", "ipvs")
+            shift = repetition % len(args.modes)
+            modes = args.modes[shift:] + args.modes[:shift]
             for mode in modes:
                 directory = output / f"r{repetition + 1}-{rate}-{mode}"
                 print(f"{directory.name}: warm {args.warmup}s, measure {args.seconds}s", flush=True)
@@ -632,7 +658,8 @@ def main():
                     trial.setup()
                     save(directory / "warmup.json", trial.generate(rate, args.warmup, "warmup", False))
                     result = trial.generate(rate, args.seconds, "measured", True)
-                    result.update({"mode": mode, "rate": rate, "repetition": repetition + 1})
+                    result.update({"mode": mode, "rate": rate, "repetition": repetition + 1,
+                                   "xdp_mode": {"xdp": "generic", "xdp-native": "native"}.get(mode)})
                     result["flags"] = qualify(result, cpus, rate)
                     if mode == "ipvs":
                         (directory / "ipvs.txt").write_text(

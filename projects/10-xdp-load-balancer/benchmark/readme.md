@@ -1,8 +1,8 @@
-# Container-backed IPVS versus generic XDP
+# Container-backed IPVS versus native and generic veth XDP
 
 This is a **single-VM UDP forwarding experiment**, not evidence that XDP is
 automatically faster or that a production application's bottleneck is its LB.
-Both modes use our native batched echo servers and the same fixed warmed tuples.
+All modes use our native batched echo servers and the same fixed warmed tuples.
 The existing sequential Python correctness client is not used for load.
 
 ```text
@@ -15,9 +15,15 @@ Docker generator -- veth -- Docker LB namespace -- veth -- Docker backend A
 
 All containers use `--network none`: no Docker bridge, published ports, external
 traffic, host routes, or host firewall/forwarding changes. The balancer is either
-Linux **IPVS round-robin/NAT**, or the existing **generic/SKB XDP** program.
-Both preserve client source addresses and reverse-NAT replies to the VIP.
-This does not compare against a userspace proxy, native/driver XDP, or NIC line rate.
+Linux **IPVS round-robin/NAT**, **native/driver veth XDP**, or **generic/SKB XDP**.
+All preserve client source addresses and reverse-NAT replies to the VIP.
+This does not compare against a userspace proxy or measure physical-NIC line rate.
+Native veth XDP is still software: normal socket senders initially create SKBs,
+unlike a physical NIC's pre-SKB native-XDP receive path.
+
+Mode names are `ipvs`, `xdp-native`, and `xdp` (the existing generic/SKB mode).
+Use `--modes ipvs,xdp-native,xdp` to include both XDP paths as distinct controls.
+Without `--modes`, the legacy `ipvs,xdp` pair is retained for compatibility.
 
 ## Prerequisites and build
 
@@ -57,23 +63,24 @@ only Python. Neither unit test command validates live BPF loading or IPVS forwar
 
 ## First live run
 
-A short paired smoke experiment verifies setup, both forwarding modes, data
+A short three-mode smoke experiment verifies setup, forwarding, data
 integrity, measurement export, and cleanup before the larger sweep:
 
 ```bash
-sudo python3 benchmark.py run --rates 10000 --seconds 2 --warmup 1 --repeats 1
+sudo python3 benchmark.py run --modes ipvs,xdp-native,xdp \
+  --rates 10000 --seconds 2 --warmup 1 --repeats 1
 ```
 
 Then the full experiment:
 
 ```bash
-sudo python3 benchmark.py run
+sudo python3 benchmark.py run --modes ipvs,xdp-native,xdp
 ```
 
 Defaults: **128 flows**, **64-byte UDP payload**, 64-message batching,
 3-second warmup, 10-second measured send phase, **three repetitions** at
-10k, 50k, 100k, 250k and 500k requests/second **per mode**. That's 30 measured
-runs and up to **54.6 million requests plus their replies**, excluding warmups.
+10k, 50k, 100k, 250k and 500k requests/second **per mode**. The three-mode command
+above makes 45 measured runs; the legacy default pair makes 30.
 Actual rates may be lower; that is reported, not assumed away. Expect several
 minutes including repeated container/network setup.
 
@@ -86,7 +93,8 @@ Consecutive ports balance both backends; backend namespace counters show actual
 distribution. Every priming exchange verifies payload and the translated VIP
 return endpoint before measurement begins.
 
-The order is IPVS/XDP in odd repetitions and XDP/IPVS in even repetitions.
+The requested mode order rotates one position per repetition. For three modes,
+each starts once across three repeats; the legacy pair still alternates its order.
 Keep this VM otherwise quiet; no script can eliminate noisy neighbors on its
 physical host. VM CPU steal is captured and flagged.
 
@@ -108,11 +116,11 @@ Explicit placement is also available:
 sudo python3 benchmark.py run --cpus 0,1 --rates 10000 --seconds 2 --warmup 1 --repeats 1
 ```
 
-Both modes use the same shared-endpoint placement and RPS masks. CPU 0's cost
+All modes use the same shared-endpoint placement and RPS masks. CPU 0's cost
 combines generation, backend application work and their kernel paths; it is
 counted **once**, not once per container. CPU 1 still provides a separate LB
 CPU-cost estimate. Near-saturation of the shared endpoint CPU is flagged once.
-This permits matched-load CPU/RTT comparisons, but endpoint contention can limit
+This permits matched-load total CPU/RTT comparisons, but endpoint contention can limit
 throughput before the LB. Do not interpret that ceiling as isolated LB capacity.
 Start with the smoke run and inspect flags before increasing rates.
 
@@ -130,28 +138,66 @@ reserved** against unrelated host processes, and no CPU quota is imposed.
 
 Every owned veth has TX checksum offload, GRO, GSO and TSO disabled/verified,
 MTU 1500, and explicit receive-packet-steering masks. Permanent neighbors remove
-ARP expiry from timed runs. The packet paths, masks and features are the same
-for both modes. IP forwarding is enabled **only inside the IPVS LB namespace**;
+ARP expiry from timed runs. Each link end explicitly has one RX queue and one
+TX queue, so the configured `rx-0` RPS mask covers all receive queues.
+Addressing, masks and offloads are
+common controls; the forwarding/delivery paths intentionally differ by mode.
+IP forwarding is enabled **only inside the IPVS LB namespace**;
 it remains disabled inside the XDP LB namespace.
 
-Pinning the userspace LB loader would not pin forwarding work. RPS steers LB
-ingress to the LB CPU, and endpoint ingress to its assigned CPU(s). TX and other
-kernel work can still run on the sending CPU. This is why the harness samples
+Pinning the userspace LB loader would not pin forwarding work. For IPVS/generic
+XDP, RPS steers LB ingress to the LB CPU and endpoint ingress to its assigned CPU(s).
+**Native XDP runs in veth NAPI before RPS**, so its forwarding work may execute
+on other selected CPUs. Native trials therefore report the LB-only normalized
+cost as unavailable (`null`); compare selected/whole-VM CPU costs and inspect
+the retained per-CPU breakdown instead. TX and other kernel work can still
+run on the sending CPU. This is why the harness samples
 **host `/proc/stat` per CPU**, including system/IRQ/softirq time, rather than only
-container/process CPU. RPS adds a common software steering cost to both modes.
+container/process CPU. Identical RPS masks do not imply identical steering
+work across the three paths.
 The XDP loader's `--benchmark` mode suppresses periodic map scans while retaining
 normal `quit`/signal shutdown and final counters.
 
 Containers drop all capabilities except NET_ADMIN for owned network setup; the
-LB additionally gets BPF/PERFMON and unconfined seccomp to load BPF. The Linux
+LB additionally gets BPF/PERFMON and unconfined seccomp to load BPF. In native
+mode only, the three endpoints also get BPF and unconfined seccomp for their
+minimal XDP_PASS loaders; PERFMON remains LB-only. The Linux
 verifier requires PERFMON for the existing packet-pointer subtraction used to
-calculate frame length; this is not perf-event sampling. These extra privileges
-are not granted to the generator or backends. The LB is not a `--privileged`
+calculate frame length; this is not perf-event sampling. PERFMON is not needed
+by endpoint pass-through programs. The LB is not a `--privileged`
 container. RPS is configured only on the newly created veth queues
 while they are still in the host namespace, then read back and verified after
 the devices move into their containers. No sysfs mount/remount is needed;
 host mount options are unchanged and Docker's `/sys` stays read-only.
 These are trusted lab programs, not a way to run untrusted images safely.
+
+## Native veth XDP
+
+Native mode uses the same balancer program and maps, with explicit
+`XDP_FLAGS_DRV_MODE`; it never retries with generic/SKB attachment. Before the
+balancer starts, each marked endpoint `eth0` receives a minimal native XDP_PASS
+program. Attaching these programs enables veth NAPI reception with GRO still
+disabled and provides the receive rings required by native redirects.
+The endpoint helpers do not rewrite packets or collect per-packet statistics.
+
+Every loader queries the selected attachment mode and checks that the actual
+program ID matches its loaded program **before READY**. Unsupported native mode,
+failed peer attachment, or a verification mismatch aborts setup before priming.
+Existing programs are never replaced. Shutdown detaches the balancer first,
+then the endpoint helpers, using the expected program FD in the selected mode.
+Partial failures still use the trial's owned-container/link cleanup.
+
+After rebuilding the image, the eight-CPU VM's matched 50k comparison is:
+
+```bash
+sudo python3 benchmark.py run --cpus 0,1,2,3,4,5,6,7 \
+  --modes ipvs,xdp-native,xdp --rates 50000 --seconds 20 --warmup 3 --repeats 3
+```
+
+The summary keeps `xdp-native` and `xdp` separate. Native mode changes veth
+delivery/NAPI behavior as well as the attachment point and requires endpoint
+pass-through programs; a difference is not attributable solely to SKB allocation.
+This experiment does not establish a hardware-NIC/native-XDP throughput ceiling.
 
 ## Reading the results
 
@@ -164,7 +210,8 @@ Results persist under `bench-results/TIMESTAMP/`:
 | `image-runtime.json` | Actual image binary hashes and selected runtime package versions |
 | `rN-RATE-MODE/trial.json` | Raw worker histograms/counts, merged metrics, per-CPU accounting, endpoint UDP-counter deltas and flags |
 | Trial `links.json` | Verified offloads and RPS masks for all six links |
-| Trial `lb.log` / `ipvs.txt` | Final XDP diagnostics / IPVS counters (include priming and warmup) |
+| Trial `lb.log` / `ipvs.txt` | Verified XDP attachment IDs/mode and final diagnostics / IPVS counters |
+| Native trial `xdp-pass-*.log` | Verified endpoint native-XDP attachment IDs and helper lifecycle |
 | Trial `backend-*.log` | Echo-server lifecycle and cumulative counts |
 | Trial `resources.json` | Unique ownership token for interrupted-run cleanup |
 

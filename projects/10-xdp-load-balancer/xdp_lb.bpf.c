@@ -336,4 +336,12 @@ int balance_udp(struct xdp_md *ctx)
                     : return_packet(ethernet, ip, udp, backend_id, bytes);
 }
 
+/// <summary>Enables native veth peer reception without changing endpoint packets.</summary>
+SEC("xdp")
+int pass_endpoint(struct xdp_md *context)
+{
+    (void)context;
+    return XDP_PASS;
+}
+
 char LICENSE[] SEC("license") = "Dual MIT/GPL";

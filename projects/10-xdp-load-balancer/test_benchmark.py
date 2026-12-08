@@ -7,11 +7,11 @@ import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from benchmark import (
     COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, kernel_activity_delta,
-    qualify, quantile, read_kernel_activity, udp_stats, write_cpu_profiles,
+    qualify, quantile, read_kernel_activity, udp_stats, write_cpu_profiles, write_summary,
 )
 
 
@@ -191,6 +191,13 @@ class BenchmarkTests(unittest.TestCase):
                 else:
                     self.assertEqual(len(flags), 1)
                     self.assertIn("CPU 0 >=95%", flags[0])
+                native_flags = qualify(dict(result, mode="xdp-native"), [0, 1], 1000)
+                self.assertIsNone(result["cpu"]["lb_core_s_per_million_completed"])
+                self.assertAlmostEqual(result["cpu"]["vm_core_s_per_million_completed"],
+                                       (1 + endpoint_busy / 100) * 1000)
+                if endpoint_busy >= 95:
+                    self.assertIn("endpoint/native-XDP work not separable", native_flags[0])
+                    self.assertNotIn("non-LB bottleneck", native_flags[0])
 
     def test_lb_loss_is_measurable_but_endpoint_drops_disqualify_an_lb_claim(self):
         """<summary>Do not discard saturation points solely because the LB dropped requests.</summary>"""
@@ -259,6 +266,145 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual(capabilities["lb"], {"NET_ADMIN", "BPF", "PERFMON"})
         for role in ("generator", "a", "b"):
             self.assertEqual(capabilities[role], {"NET_ADMIN"})
+
+    def test_native_setup_readies_endpoint_programs_before_forwarding_without_generic_fallback(self):
+        """<summary>Require native peer reception, scoped privileges, and successful attachment before priming.</summary>"""
+        for mode, failed_helper in (("ipvs", None), ("xdp", None), ("xdp-native", None),
+                                    ("xdp-native", "xdp-pass-a"), ("xdp-native", "lb")):
+            with self.subTest(mode=mode, failed_helper=failed_helper), tempfile.TemporaryDirectory() as output:
+                root = Path(output)
+                (root / "image-runtime.json").write_text("{}\n", encoding="utf-8")
+                trial = Trial(SimpleNamespace(image="test-image", flows=128, payload=64),
+                              mode, root / "trial", [0, 1, 2, 3])
+                commands = []
+                helpers = []
+                creates = {}
+                links = []
+                original_write = Path.write_text
+
+                def fake_write(path, text, *arguments, **keywords):
+                    """<summary>Keep queue writes mocked and trial artifacts in the temporary directory.</summary>"""
+                    if path.name == "rps_cpus":
+                        return len(text)
+                    return original_write(path, text, *arguments, **keywords)
+
+                def fake_run(arguments):
+                    """<summary>Model only the owned container and veth setup commands.</summary>"""
+                    if arguments[:len(DOCKER) + 1] == DOCKER + ["run"]:
+                        role = arguments[arguments.index("--name") + 1].rsplit("-", 1)[1]
+                        creates[role] = arguments
+                        return role
+                    if arguments[:len(DOCKER) + 1] == DOCKER + ["inspect"]:
+                        return json.dumps([{"Id": arguments[-1], "State": {"Pid": 123, "Running": True}}])
+                    if arguments[:len(DOCKER) + 1] == DOCKER + ["logs"]:
+                        return "READY\n"
+                    if arguments[:3] == ["ip", "link", "add"]:
+                        links.append(arguments)
+                        return ""
+                    if arguments[:3] == ["ip", "link", "set"] and "netns" in arguments:
+                        return ""
+                    raise AssertionError(f"Unexpected setup command: {arguments}")
+
+                def fake_execute(role, *arguments):
+                    """<summary>Return the configured RPS mask and retain namespace commands for assertions.</summary>"""
+                    commands.append((role, arguments))
+                    if arguments[0] == "cat" and arguments[1].endswith("/rps_cpus"):
+                        return cpu_mask(trial.roles[role])
+                    return ""
+
+                def fake_spawn(role, name, arguments):
+                    """<summary>Simulate READY or a concrete native attachment failure without starting processes.</summary>"""
+                    helpers.append((role, name, arguments))
+                    if name == failed_helper:
+                        raise RuntimeError("native attachment refused")
+                    return Mock(), root / f"{name}.log"
+
+                with patch("benchmark.run", side_effect=fake_run), \
+                        patch.object(Path, "write_text", fake_write), \
+                        patch("benchmark.disable_offloads"), \
+                        patch.object(trial, "execute", side_effect=fake_execute), \
+                        patch.object(trial, "spawn", side_effect=fake_spawn):
+                    if failed_helper:
+                        with self.assertRaisesRegex(RuntimeError, "native attachment refused"):
+                            trial.setup()
+                    else:
+                        trial.setup()
+                for role, command in creates.items():
+                    capabilities = {command[index + 1] for index, value in enumerate(command)
+                                    if value == "--cap-add"}
+                    expected = {"NET_ADMIN"}
+                    if role == "lb" or mode == "xdp-native":
+                        expected.add("BPF")
+                        self.assertIn("seccomp=unconfined", command)
+                    if role == "lb":
+                        expected.add("PERFMON")
+                    self.assertEqual(capabilities, expected)
+                for command in links:
+                    self.assertEqual(command.count("numrxqueues"), 2)
+                    self.assertEqual(command.count("numtxqueues"), 2)
+                    for index, value in enumerate(command):
+                        if value in ("numrxqueues", "numtxqueues"):
+                            self.assertEqual(command[index + 1], "1")
+                primed = any("prime" in command for _, command in commands)
+                self.assertEqual(primed, failed_helper is None)
+                if mode == "xdp-native":
+                    expected = [
+                        (role, f"xdp-pass-{role}", ["xdp_lb", "--benchmark", "--native", "--endpoint", role])
+                        for role in ("generator", "a", "b")
+                    ] + [("lb", "lb", ["xdp_lb", "--benchmark", "--native"])]
+                    self.assertEqual(helpers, expected[:len(helpers)])
+                    if failed_helper is None:
+                        self.assertEqual(len(helpers), 4)
+                elif mode == "xdp":
+                    self.assertEqual(helpers, [("lb", "lb", ["xdp_lb", "--benchmark"])])
+                else:
+                    self.assertEqual(helpers, [])
+
+    def test_native_shutdown_detaches_balancer_before_peers_and_reports_helper_failure(self):
+        """<summary>Keep redirect destinations available until forwarding stops and still clean up on failure.</summary>"""
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as output:
+                trial = Trial(SimpleNamespace(), "xdp-native", Path(output) / "trial", [0, 1])
+                stopped = []
+                for name in ("xdp-pass-generator", "xdp-pass-a", "xdp-pass-b", "lb"):
+                    process = Mock()
+                    process.poll.return_value = None
+                    process.wait.return_value = exit_code if name == "lb" else 0
+                    process.stdin.write.side_effect = lambda text, name=name: stopped.append((name, text))
+                    trial.loaders.append((name, process))
+                with patch("benchmark.cleanup") as clean:
+                    if exit_code:
+                        with self.assertRaisesRegex(RuntimeError, "inspect lb.log"):
+                            trial.close()
+                    else:
+                        trial.close()
+                clean.assert_called_once_with(trial.token)
+                self.assertEqual(stopped, [
+                    ("lb", "quit\n"), ("xdp-pass-b", "quit\n"),
+                    ("xdp-pass-a", "quit\n"), ("xdp-pass-generator", "quit\n"),
+                ])
+
+    def test_summary_keeps_native_and_generic_results_separate(self):
+        """<summary>Do not merge different attachment modes into one XDP median or qualifying rate.</summary>"""
+        arguments = SimpleNamespace(rates=[1000], modes=["ipvs", "xdp-native", "xdp"],
+                                    max_loss_pct=0.1, slo_us=1000)
+        results = [{
+            "mode": mode, "rate": 1000, "flags": [],
+            "traffic": aggregate([worker({"10": 1000})], 1),
+            "cpu": {"core_s_per_million_completed": cost,
+                    "lb_core_s_per_million_completed": None if mode == "xdp-native" else cost / 2,
+                    "vm_core_s_per_million_completed": cost},
+        } for mode, cost in (("ipvs", 10), ("xdp-native", 8), ("xdp", 20))]
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            write_summary(root, results, arguments)
+            summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual([(row["mode"], row["core_s_per_million_completed"])
+                          for row in summary["median_trials"]],
+                         [("ipvs", 10), ("xdp-native", 8), ("xdp", 20)])
+        self.assertEqual(summary["highest_tested_qualifying_rps"],
+                         {"ipvs": 1000, "xdp-native": 1000, "xdp": 1000})
+        self.assertIsNone(summary["median_trials"][1]["lb_core_s_per_million_completed"])
 
 
 if __name__ == "__main__":

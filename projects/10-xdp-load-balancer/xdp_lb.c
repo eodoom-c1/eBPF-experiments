@@ -25,6 +25,7 @@
 
 static volatile sig_atomic_t stop_requested;
 static const char *const interface_names[3] = {"p10-front", "p10-a", "p10-b"};
+static const char *const endpoint_names[3] = {"generator", "a", "b"};
 static const __u8 interface_macs[3][6] =
 {
     {0x02, 0x10, 0x00, 0x00, 0x00, 0x01},
@@ -49,11 +50,15 @@ static void request_stop(int signal_number)
 
 /// <summary>Inspects one fixed lab port without changing its configuration.</summary>
 /// <param name="slot">Frontend, backend A, or backend B index in the fixed interface arrays.</param>
+/// <param name="endpoint">Inspect the matching endpoint eth0 instead of its LB-side port.</param>
 /// <param name="port">Receives the validated interface index and MAC address.</param>
 /// <returns>Zero on success, or -1 after refusing a missing, foreign, or misconfigured link.</returns>
-static int inspect_port(unsigned int slot, struct lb_interface *port)
+static int inspect_port(unsigned int slot, int endpoint, struct lb_interface *port)
 {
-    const char *name = interface_names[slot];
+    const char *name = endpoint ? "eth0" : interface_names[slot];
+    __u8 expected_mac[6];
+    memcpy(expected_mac, interface_macs[slot], sizeof(expected_mac));
+    if (endpoint) expected_mac[5] = 2;
     unsigned int index = if_nametoindex(name);
     if (index == 0 || index > INT_MAX)
     {
@@ -108,7 +113,7 @@ static int inspect_port(unsigned int slot, struct lb_interface *port)
         perror("Cannot inspect lab MAC");
         goto cleanup;
     }
-    if (memcmp(request.ifr_hwaddr.sa_data, interface_macs[slot], 6) != 0)
+    if (memcmp(request.ifr_hwaddr.sa_data, expected_mac, 6) != 0)
     {
         fprintf(stderr, "Refusing %s: unexpected MAC address.\n", name);
         goto cleanup;
@@ -134,7 +139,7 @@ static int inspect_port(unsigned int slot, struct lb_interface *port)
         goto cleanup;
     }
     port->ifindex = index;
-    memcpy(port->mac, interface_macs[slot], 6);
+    memcpy(port->mac, expected_mac, 6);
     result = 0;
 
 cleanup:
@@ -286,26 +291,64 @@ static int handle_command(const char *line, struct xdp_lb_bpf *skeleton,
     return 0;
 }
 
-/// <summary>Runs a lab-only three-port generic-XDP load balancer with manual health controls.</summary>
-/// <param name="argc">Argument count; --help or --benchmark is optional.</param>
-/// <param name="argv">Benchmark mode suppresses periodic map scans but retains operator shutdown.</param>
+/// <summary>Runs the marked lab balancer or a native-XDP endpoint pass-through helper.</summary>
+/// <param name="argc">Number of explicit loader options.</param>
+/// <param name="argv">Selects benchmark output, native attachment, or one owned endpoint.</param>
 /// <returns>EXIT_SUCCESS after owned detachment, or EXIT_FAILURE on a reported error.</returns>
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--help") == 0)
     {
-        printf("Usage: %s [--benchmark]\n"
+        printf("Usage: %s [--benchmark] [--native [--endpoint generator|a|b]]\n"
                "Fixed Project 10 veth lab only. Commands: a|b up|drain|down, status, quit.\n"
-               "--benchmark: READY after attachment; no periodic snapshots during measurement.\n",
+               "--benchmark: READY after verified attachment; no periodic snapshots.\n"
+               "--native: require driver XDP; never fall back to generic/SKB mode.\n"
+               "Native redirects need prepared peers; benchmark.py configures them.\n"
+               "--endpoint: native XDP_PASS on marked eth0; only accepts quit.\n",
                argv[0]);
         return EXIT_SUCCESS;
     }
-    int benchmark = argc == 2 && strcmp(argv[1], "--benchmark") == 0;
-    if (argc != 1 && !benchmark)
+    int benchmark = 0;
+    int endpoint = -1;
+    __u32 xdp_flags = XDP_FLAGS_SKB_MODE;
+    for (int argument = 1; argument < argc; argument++)
     {
-        fprintf(stderr, "Usage: %s [--help|--benchmark]\n", argv[0]);
+        if (strcmp(argv[argument], "--benchmark") == 0)
+        {
+            benchmark = 1;
+        }
+        else if (strcmp(argv[argument], "--native") == 0)
+        {
+            xdp_flags = XDP_FLAGS_DRV_MODE;
+        }
+        else if (strcmp(argv[argument], "--endpoint") == 0 && argument + 1 < argc)
+        {
+            const char *name = argv[++argument];
+            endpoint = -1;
+            for (int slot = 0; slot < 3; slot++)
+            {
+                if (strcmp(name, endpoint_names[slot]) == 0) endpoint = slot;
+            }
+            if (endpoint < 0)
+            {
+                fprintf(stderr, "Unknown endpoint: %s; expected generator, a, or b.\n", name);
+                return EXIT_FAILURE;
+            }
+        }
+        else
+        {
+            fprintf(stderr, "Unknown or incomplete option: %s; use --help.\n", argv[argument]);
+            return EXIT_FAILURE;
+        }
+    }
+    if (endpoint >= 0 && xdp_flags != XDP_FLAGS_DRV_MODE)
+    {
+        fprintf(stderr, "--endpoint requires --native.\n");
         return EXIT_FAILURE;
     }
+    const char *mode_name = xdp_flags == XDP_FLAGS_DRV_MODE ? "native" : "generic";
+    unsigned int first_port = endpoint < 0 ? 0 : (unsigned int)endpoint;
+    unsigned int end_port = endpoint < 0 ? 3 : first_port + 1;
     struct xdp_lb_bpf *skeleton = NULL;
     struct lb_count *buffer = NULL;
     struct lb_interface ports[3] = {0};
@@ -319,9 +362,9 @@ int main(int argc, char **argv)
         fprintf(stderr, "Cannot determine possible CPU count (%d).\n", possible);
         return EXIT_FAILURE;
     }
-    for (unsigned int port = 0; port < 3; port++)
+    for (unsigned int port = first_port; port < end_port; port++)
     {
-        if (inspect_port(port, &ports[port]) != 0) return EXIT_FAILURE;
+        if (inspect_port(port, endpoint >= 0, &ports[port]) != 0) return EXIT_FAILURE;
     }
     config.frontend = ports[0];
     const char *const backend_addresses[LB_BACKENDS] = {"198.18.1.2", "198.18.2.2"};
@@ -363,13 +406,23 @@ int main(int argc, char **argv)
         goto cleanup;
     }
     skeleton->rodata->configuration = config;
-    int error = xdp_lb_bpf__load(skeleton);
+    int error = bpf_program__set_autoload(skeleton->progs.balance_udp, endpoint < 0);
+    if (error == 0)
+    {
+        error = bpf_program__set_autoload(skeleton->progs.pass_endpoint, endpoint >= 0);
+    }
+    if (error != 0)
+    {
+        fprintf(stderr, "Cannot select XDP program: %s (%d).\n", strerror(-error), error);
+        goto cleanup;
+    }
+    error = xdp_lb_bpf__load(skeleton);
     if (error != 0)
     {
         fprintf(stderr, "Cannot load XDP balancer: %s (%d).\n", strerror(-error), error);
         goto cleanup;
     }
-    for (__u32 backend = 0; backend < LB_BACKENDS; backend++)
+    for (__u32 backend = 0; endpoint < 0 && backend < LB_BACKENDS; backend++)
     {
         __u32 state = BACKEND_UP;
         if (bpf_map_update_elem(bpf_map__fd(skeleton->maps.backend_states),
@@ -379,23 +432,49 @@ int main(int argc, char **argv)
             goto cleanup;
         }
     }
-    program_fd = bpf_program__fd(skeleton->progs.balance_udp);
-    for (unsigned int port = 0; port < 3; port++)
+    program_fd = bpf_program__fd(endpoint < 0 ? skeleton->progs.balance_udp
+                                            : skeleton->progs.pass_endpoint);
+    struct bpf_prog_info info = {0};
+    __u32 info_size = sizeof(info);
+    if (bpf_obj_get_info_by_fd(program_fd, &info, &info_size) != 0)
     {
+        perror("Cannot identify loaded XDP program");
+        goto cleanup;
+    }
+    for (unsigned int port = first_port; port < end_port; port++)
+    {
+        const char *name = endpoint < 0 ? interface_names[port] : "eth0";
         error = bpf_xdp_attach((int)ports[port].ifindex, program_fd,
-                               XDP_FLAGS_SKB_MODE | XDP_FLAGS_UPDATE_IF_NOEXIST, NULL);
+                               xdp_flags | XDP_FLAGS_UPDATE_IF_NOEXIST, NULL);
         if (error != 0)
         {
-            fprintf(stderr, "Cannot attach to %s without replacement: %s (%d).\n",
-                    interface_names[port], strerror(-error), error);
+            fprintf(stderr, "Cannot attach %s XDP to %s without replacement: %s (%d).\n",
+                    mode_name, name, strerror(-error), error);
             goto cleanup;
         }
         attached[port] = 1;
+        __u32 actual_id = 0;
+        error = bpf_xdp_query_id((int)ports[port].ifindex, xdp_flags, &actual_id);
+        if (error != 0 || actual_id != info.id)
+        {
+            fprintf(stderr, "Cannot verify %s XDP on %s: expected program %u, got %u (%d).\n",
+                    mode_name, name, info.id, actual_id, error);
+            goto cleanup;
+        }
+        printf("Verified %s XDP on %s: program %u.\n", mode_name, name, actual_id);
     }
-    puts("UDP VIP 198.18.0.100:9090 -> A 198.18.1.2:9090 / B 198.18.2.2:9090.");
-    puts("Commands: a|b up|drain|down, status, quit. Ctrl+C also detaches.");
-    puts("Manual health only. Flow entries persist until restart; no live-flow remapping.");
-    if (print_snapshot(skeleton, possible, buffer) != 0) goto cleanup;
+    if (endpoint < 0)
+    {
+        puts("UDP VIP 198.18.0.100:9090 -> A 198.18.1.2:9090 / B 198.18.2.2:9090.");
+        puts("Commands: a|b up|drain|down, status, quit. Ctrl+C also detaches.");
+        puts("Manual health only. Flow entries persist until restart; no live-flow remapping.");
+        if (print_snapshot(skeleton, possible, buffer) != 0) goto cleanup;
+    }
+    else
+    {
+        printf("Native XDP_PASS endpoint: %s. Commands: quit. Ctrl+C also detaches.\n",
+               endpoint_names[endpoint]);
+    }
     if (benchmark)
     {
         puts("READY");
@@ -461,7 +540,12 @@ int main(int argc, char **argv)
                     else
                     {
                         command[used] = '\0';
-                        if (handle_command(command, skeleton, possible, buffer) != 0)
+                        if (endpoint >= 0)
+                        {
+                            if (strcmp(command, "quit") == 0) stop_requested = 1;
+                            else fprintf(stderr, "Endpoint helper accepts only quit.\n");
+                        }
+                        else if (handle_command(command, skeleton, possible, buffer) != 0)
                         {
                             status = EXIT_FAILURE;
                             stop_requested = 1;
@@ -485,7 +569,7 @@ int main(int argc, char **argv)
             status = EXIT_FAILURE;
             break;
         }
-        if (!benchmark && now.tv_sec - last.tv_sec >= 5)
+        if (endpoint < 0 && !benchmark && now.tv_sec - last.tv_sec >= 5)
         {
             if (print_snapshot(skeleton, possible, buffer) != 0)
             {
@@ -497,22 +581,22 @@ int main(int argc, char **argv)
     }
 
 cleanup:
-    for (unsigned int port = 0; port < 3; port++)
+    for (unsigned int port = first_port; port < end_port; port++)
     {
         if (!attached[port]) continue;
         // Closing a skeleton does not undo a rtnetlink XDP attachment.
         // Expected-FD matching refuses to detach an unknown replacement.
         LIBBPF_OPTS(bpf_xdp_attach_opts, options, .old_prog_fd = program_fd);
-        int error = bpf_xdp_detach((int)ports[port].ifindex, XDP_FLAGS_SKB_MODE, &options);
+        int error = bpf_xdp_detach((int)ports[port].ifindex, xdp_flags, &options);
         if (error != 0)
         {
             fprintf(stderr, "Cannot detach our program from %s: %s (%d).\n"
                     "Inspect the lab; cleanup can remove its marked links.\n",
-                    interface_names[port], strerror(-error), error);
+                    endpoint < 0 ? interface_names[port] : "eth0", strerror(-error), error);
             status = EXIT_FAILURE;
         }
     }
-    if (status == EXIT_SUCCESS && print_snapshot(skeleton, possible, buffer) != 0)
+    if (endpoint < 0 && status == EXIT_SUCCESS && print_snapshot(skeleton, possible, buffer) != 0)
     {
         status = EXIT_FAILURE;
     }
