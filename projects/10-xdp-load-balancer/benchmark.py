@@ -142,8 +142,8 @@ def write_cpu_profiles(output, recording):
             try:
                 subprocess.run([
                     "perf", "report", "--input", str(recording), "--stdio", "--no-children",
-                    "--call-graph", "none", "--sort", "cpu,symbol", "--show-nr-samples",
-                    "--show-total-period", "--percent-limit", "0.5", "--time", window,
+                    "--call-graph", "none", "--sort", "symbol", "--show-nr-samples",
+                    "--show-total-period", "--percent-limit", "0", "--time", window,
                 ], stdout=stream, stderr=subprocess.STDOUT, text=True, check=True, timeout=60)
             except subprocess.CalledProcessError as error:
                 raise RuntimeError(f"perf report failed; inspect {report}") from error

@@ -240,8 +240,8 @@ sudo perf record -a -C 0,1,2,3,4,5,6,7 -e cpu-clock:k -F 199 \
   python3 benchmark.py run --output "$profile" --cpus 0,1,2,3,4,5,6,7 \
     --rates 50000 --seconds 20 --warmup 3 --repeats 1
 sudo python3 benchmark.py profile-report "$profile" --data "${profile}.data"
-cat "$profile/r1-50000-ipvs/perf-kernel.txt"
-cat "$profile/r1-50000-xdp/perf-kernel.txt"
+head -n 70 "$profile/r1-50000-ipvs/perf-kernel.txt"
+head -n 70 "$profile/r1-50000-xdp/perf-kernel.txt"
 ```
 
 `cpu-clock:k` samples kernel execution without requiring virtualized hardware
@@ -252,9 +252,13 @@ warmup, other modes and cleanup are excluded from each report, though they are
 present in the original recording. Older results lack these timestamps and must
 be recaptured; do not combine a recording with trials from a different run.
 
-Each `perf-kernel.txt` contains flat self samples/periods by CPU and symbol, with
-entries below 0.5% hidden to keep the first report short. The original recording
-retains call chains for follow-up analysis. Report percentages are distributions
+Each `perf-kernel.txt` contains all flat self samples/periods grouped by symbol
+across CPUs, without a percentage cutoff. Idle samples can dominate a lightly
+loaded eight-CPU VM; a cutoff against all samples would hide much of the actual
+packet-processing work, especially if also split by CPU. The commands above
+display only the first 70 lines; complete reports remain on disk. The original
+recording retains CPU IDs and call chains for follow-up analysis.
+Report percentages are distributions
 within that profile, **not busy core-seconds per request**; idle, profiler and
 unrelated host activity can appear. Interpret hotspots alongside that trial's
 completed-request counts, per-CPU busy costs and flags. These kernel-only profiles
@@ -263,6 +267,16 @@ throttling or unresolved symbols; an incomplete profile is not proof of absence.
 Profiling adds overhead, so use the earlier unprofiled repeats as the performance
 baseline. No forwarding changes, global sysctl changes or extra container
 capabilities are introduced by this workflow.
+
+After updating report formatting, regenerate reports from the existing capture
+without running any more traffic. For the most recent capture:
+
+```bash
+data=$(ls -t bench-results/cpu-profile-*.data | head -n 1)
+sudo python3 benchmark.py profile-report "${data%.data}" --data "$data"
+head -n 70 "${data%.data}/r1-50000-ipvs/perf-kernel.txt"
+head -n 70 "${data%.data}/r1-50000-xdp/perf-kernel.txt"
+```
 
 ## Cleanup
 

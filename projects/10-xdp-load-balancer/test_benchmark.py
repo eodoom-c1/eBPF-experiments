@@ -82,7 +82,7 @@ class BenchmarkTests(unittest.TestCase):
                 command = call.args[0]
                 self.assertEqual(command[command.index("--time") + 1], expected)
                 self.assertEqual(command[command.index("--input") + 1], str(root / "capture.data"))
-                self.assertIn("cpu,symbol", command)
+                self.assertIn("symbol", command)
                 self.assertTrue(call.kwargs["check"])
                 self.assertIn("completed requests: 500000",
                               (root / f"r1-50000-{mode}" / "perf-kernel.txt").read_text())
