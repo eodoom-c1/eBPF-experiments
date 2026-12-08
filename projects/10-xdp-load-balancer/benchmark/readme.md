@@ -278,6 +278,38 @@ head -n 70 "${data%.data}/r1-50000-ipvs/perf-kernel.txt"
 head -n 70 "${data%.data}/r1-50000-xdp/perf-kernel.txt"
 ```
 
+For a dispatch/scheduling follow-up, each new measured `trial.json` also includes
+`kernel_activity`: VM-wide context-switch counts from `/proc/stat`, plus NET_RX,
+NET_TX and SCHED softirq invocation counts summed over the selected CPUs from
+`/proc/softirqs`. These are **event counts, not packets or CPU time**. The snapshots
+bracket the CPU-measurement window (including start lead and drain), not setup or
+warmup; reads of the separate proc files are not atomic. Context switches include
+all VM CPUs and unrelated host activity. Compare deltas at matched completed
+request counts; sampling at `handle_softirqs` alone does not count activations.
+An unprofiled pair avoids attributing the recorder's own activity to forwarding:
+
+```bash
+out="bench-results/activity-$(date +%Y%m%d-%H%M%S)"
+sudo python3 benchmark.py run --cpus 0,1,2,3,4,5,6,7 \
+  --rates 50000 --seconds 20 --warmup 3 --repeats 1 --output "$out"
+
+python3 - "$out" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+for path in sorted(Path(sys.argv[1]).glob("*/trial.json")):
+    data = json.loads(path.read_text())
+    print(json.dumps({
+        "mode": data["mode"], "completed": data["traffic"]["received"],
+        "core_s_per_million": data["cpu"]["core_s_per_million_completed"],
+        **data["kernel_activity"], "flags": data["flags"],
+    }))
+PY
+```
+
+Only the Python harness changes; no Docker image rebuild is required.
+
 ## Cleanup
 
 Normal completion, errors and Ctrl+C attempt cleanup. No container/image prune,

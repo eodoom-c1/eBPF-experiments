@@ -94,6 +94,39 @@ def read_cpu():
     return time.monotonic_ns(), values
 
 
+def read_kernel_activity(cpus):
+    """<summary>Read VM context switches and selected-CPU network/scheduler softirq invocation counts.</summary>"""
+    context = [line.split() for line in Path("/proc/stat").read_text().splitlines()
+               if line.startswith("ctxt ")]
+    lines = Path("/proc/softirqs").read_text().splitlines()
+    if len(context) != 1 or len(context[0]) != 2 or not lines:
+        raise RuntimeError("Missing or malformed host context-switch/softirq counters")
+    header = lines[0].split()
+    if not all(f"CPU{cpu}" in header for cpu in cpus):
+        raise RuntimeError("Selected CPUs missing from /proc/softirqs")
+    indices = [header.index(f"CPU{cpu}") for cpu in cpus]
+    rows = {}
+    for line in lines[1:]:
+        name, _, values = line.partition(":")
+        rows[name.strip()] = values.split()
+    counters = {"context_switches_vm": int(context[0][1])}
+    for name in ("NET_RX", "NET_TX", "SCHED"):
+        if name not in rows or len(rows[name]) != len(header):
+            raise RuntimeError(f"Missing or malformed /proc/softirqs row: {name}")
+        counters[f"softirq_{name}_selected"] = sum(int(rows[name][index]) for index in indices)
+    return counters
+
+
+def kernel_activity_delta(before, after):
+    """<summary>Retain raw event-count deltas and reject changed/reset host accounting.</summary>"""
+    if before.keys() != after.keys():
+        raise RuntimeError("Host kernel activity counters changed during trial")
+    delta = {key: after[key] - value for key, value in before.items()}
+    if any(value < 0 for value in delta.values()):
+        raise RuntimeError("Host kernel activity counters reset during trial")
+    return delta
+
+
 def cpu_cost(before, after, cpus, ticks):
     """<summary>Exclude idle, iowait and steal from busy time; guest fields are already included in user/nice.</summary>"""
     elapsed = (after[0] - before[0]) / 1e9
@@ -348,6 +381,7 @@ class Trial:
             offset += flows
         udp_before = {role: udp_stats(self.execute(role, "cat", "/proc/net/snmp"))
                       for role in ("generator", "a", "b")} if measure else {}
+        activity_before = read_kernel_activity(self.cpus) if measure else None
         before = read_cpu() if measure else None
         started = time.monotonic_ns() + 100_000_000
         for process, _ in workers:
@@ -357,10 +391,12 @@ class Trial:
             if process.wait(timeout=seconds + 5) != 0:
                 raise RuntimeError(f"Native generator failed; inspect {path}")
         after = read_cpu() if measure else None
+        activity_after = read_kernel_activity(self.cpus) if measure else None
         raw = [json.loads(path.read_text(encoding="utf-8").splitlines()[-1]) for _, path in workers]
         result = {"workers": raw, "traffic": aggregate(raw, seconds)}
         if measure:
             result["cpu"] = cpu_cost(before, after, self.cpus, os.sysconf("SC_CLK_TCK"))
+            result["kernel_activity"] = kernel_activity_delta(activity_before, activity_after)
             result["udp_delta"] = {}
             for role, previous in udp_before.items():
                 latest = udp_stats(self.execute(role, "cat", "/proc/net/snmp"))

@@ -10,8 +10,8 @@ import unittest
 from unittest.mock import patch
 
 from benchmark import (
-    COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, qualify, quantile, udp_stats,
-    write_cpu_profiles,
+    COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, kernel_activity_delta,
+    qualify, quantile, read_kernel_activity, udp_stats, write_cpu_profiles,
 )
 
 
@@ -86,6 +86,41 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertTrue(call.kwargs["check"])
                 self.assertIn("completed requests: 500000",
                               (root / f"r1-50000-{mode}" / "perf-kernel.txt").read_text())
+
+    def test_kernel_activity_selects_header_cpu_ids_and_differences_event_counts(self):
+        """<summary>Exclude unselected CPUs and preserve the distinct VM-wide context-switch scope.</summary>"""
+        texts = {
+            "stat": "cpu 1 2 3 4\nctxt 900\n",
+            "softirqs": " CPU0 CPU3 CPU7\n"
+                        " NET_RX: 10000 20 30\n NET_TX: 20000 40 50\n SCHED: 30000 60 70\n",
+        }
+
+        def fake_read(path, *arguments, **keywords):
+            """<summary>Supply host proc snapshots without requiring Linux or kernel activity.</summary>"""
+            return texts[path.name]
+
+        with patch.object(Path, "read_text", fake_read):
+            before = read_kernel_activity([3, 7])
+            texts["stat"] = "cpu 1 2 3 4\nctxt 1300\n"
+            texts["softirqs"] = (" CPU0 CPU3 CPU7\n"
+                                " NET_RX: 99999 23 35\n NET_TX: 99999 47 61\n SCHED: 99999 73 87\n")
+            after = read_kernel_activity([3, 7])
+            with self.assertRaisesRegex(RuntimeError, "Selected CPUs missing"):
+                read_kernel_activity([1])
+            texts["softirqs"] = " CPU0 CPU3 CPU7\n NET_RX: 1 2 3\n"
+            with self.assertRaisesRegex(RuntimeError, "Missing or malformed"):
+                read_kernel_activity([3, 7])
+            texts["stat"] = "cpu 1 2 3 4\n"
+            with self.assertRaisesRegex(RuntimeError, "Missing or malformed"):
+                read_kernel_activity([3, 7])
+        self.assertEqual(kernel_activity_delta(before, after), {
+            "context_switches_vm": 400, "softirq_NET_RX_selected": 8,
+            "softirq_NET_TX_selected": 18, "softirq_SCHED_selected": 30,
+        })
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            kernel_activity_delta(after, before)
+        with self.assertRaisesRegex(RuntimeError, "changed"):
+            kernel_activity_delta(before, {"context_switches_vm": 1300})
 
     def test_cpu_profiles_reject_missing_windows_and_surface_perf_failure(self):
         """<summary>Never substitute an entire mixed-mode recording for missing phase timestamps.</summary>"""
