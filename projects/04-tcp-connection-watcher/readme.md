@@ -78,8 +78,12 @@ The kernel program:
 3. Calls `bpf_ringbuf_submit` to publish the record.
 
 Every successful reservation must eventually be submitted or discarded. A
-failed reservation increments `ring_drops`; the program never blocks a TCP
-operation waiting for the consumer.
+failed reservation increments `ring_drops`. Address fields are copied with
+checked `bpf_core_read` calls: these use the kernel's safe-read helper and avoid
+compiler-generated dereferences of adjusted tracepoint-context pointers, which
+the verifier can reject. If an address read fails, the reserved record is
+discarded, `ring_drops` increases, and a diagnostic trace message reports the
+read error. The program never blocks a TCP operation waiting for the consumer.
 
 Userspace creates a consumer with `ring_buffer__new` and calls
 `ring_buffer__poll`. libbpf manages the mapped ring and invokes `handle_event`
@@ -113,7 +117,7 @@ connections are not silently evicted to make room.
 
 | Diagnostic | Meaning |
 |---|---|
-| Ring drops | Could not reserve a record; counts missing events, not connections |
+| Ring drops | Could not reserve a record, or discarded it after an address-read failure; counts missing events, not connections |
 | Tracking failures | Could not store connection origin/state; later outcomes can be missing |
 | Cleanup failures | Could not delete a completed connection entry |
 | Comm failures | Could not obtain the initiating task's name |

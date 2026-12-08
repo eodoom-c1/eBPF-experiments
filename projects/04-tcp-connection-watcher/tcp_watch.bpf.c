@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: (MIT OR GPL-2.0-only)
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_core_read.h>
 
 #include "tcp_watch.h"
 
@@ -84,7 +85,7 @@ static __always_inline void record_diagnostic(enum diagnostic_kind kind)
 /// <param name="kind">Meaning of this observation.</param>
 /// <param name="observed_ns">Monotonic nanoseconds at this transition.</param>
 /// <remarks>
-/// Reservation failure drops this record, not the underlying TCP operation.
+/// Reservation or address-read failure drops this record, not the TCP operation.
 /// Connection tracking continues even when userspace cannot keep up.
 /// </remarks>
 static __always_inline void emit_event(
@@ -110,15 +111,35 @@ static __always_inline void emit_event(
     event->destination_port = ctx->dport;
     event->kind = kind;
 
+    // A memcpy can make Clang dereference an adjusted context pointer, which
+    // tracepoint verifiers reject. bpf_core_read relocates the field address
+    // and uses bpf_probe_read_kernel to copy it without that direct dereference.
+    long error;
     if (event->family == TCP_WATCH_IPV4)
     {
-        __builtin_memcpy(event->source_address, ctx->saddr, 4);
-        __builtin_memcpy(event->destination_address, ctx->daddr, 4);
+        error = bpf_core_read(event->source_address, 4, &ctx->saddr);
+        if (error == 0)
+        {
+            error = bpf_core_read(event->destination_address, 4, &ctx->daddr);
+        }
     }
     else
     {
-        __builtin_memcpy(event->source_address, ctx->saddr_v6, 16);
-        __builtin_memcpy(event->destination_address, ctx->daddr_v6, 16);
+        error = bpf_core_read(event->source_address, 16, &ctx->saddr_v6);
+        if (error == 0)
+        {
+            error = bpf_core_read(event->destination_address, 16, &ctx->daddr_v6);
+        }
+    }
+
+    if (error != 0)
+    {
+        // Release the reserved record without delivering incomplete endpoints.
+        // Tracking still continues; this counter counts undelivered records.
+        bpf_ringbuf_discard(event, 0);
+        record_diagnostic(RING_DROP);
+        bpf_printk("p4_tcp address read failed: %ld", error);
+        return;
     }
 
     // Commit the record for userspace. Flags zero use adaptive notification:
