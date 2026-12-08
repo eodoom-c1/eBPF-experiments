@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from benchmark import (
-    COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, kernel_activity_delta,
+    COUNT_FIELDS, DOCKER, NGINX_CONFIG, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, kernel_activity_delta,
     qualify, quantile, read_kernel_activity, udp_stats, write_cpu_profiles, write_summary,
 )
 
@@ -65,7 +65,7 @@ class BenchmarkTests(unittest.TestCase):
                 (123_456_789_000_000_001, 123_456_799_000_000_002),
                 (123_456_899_000_000_003, 123_456_909_000_000_004),
             ]
-            for mode, (start, end) in zip(("ipvs", "xdp"), windows):
+            for mode, (start, end) in zip(("nginx", "xdp-native"), windows):
                 directory = root / f"r1-50000-{mode}"
                 directory.mkdir()
                 (directory / "trial.json").write_text(json.dumps({
@@ -75,7 +75,7 @@ class BenchmarkTests(unittest.TestCase):
             with patch("benchmark.subprocess.run") as report:
                 write_cpu_profiles(root, root / "capture.data")
             self.assertEqual(report.call_count, 2)
-            for call, mode, expected in zip(report.call_args_list, ("ipvs", "xdp"), (
+            for call, mode, expected in zip(report.call_args_list, ("nginx", "xdp-native"), (
                 "123456789.000000001,123456799.000000002",
                 "123456899.000000003,123456909.000000004",
             )):
@@ -203,14 +203,17 @@ class BenchmarkTests(unittest.TestCase):
         """<summary>Do not discard saturation points solely because the LB dropped requests.</summary>"""
         cpus = [0, 1, 2, 3]
         result = {
+            "mode": "nginx",
             "traffic": aggregate([worker({"10": 500}, sent=1000)], 1),
             "cpu": {"selected_busy_s": 0.4,
                     "per_cpu": {name: {"busy_pct": 10, "busy_s": 0.4 if name == "cpu" else 0.1,
                                        "steal_pct": 0}
                                 for name in ("cpu", "cpu0", "cpu1", "cpu2", "cpu3")}},
             "udp_delta": {role: {"InErrors": 0, "RcvbufErrors": 0, "SndbufErrors": 0}
-                          for role in ("generator", "a", "b")},
+                          for role in ("generator", "lb", "a", "b")},
         }
+        result["udp_delta"]["lb"]["RcvbufErrors"] = 500
+        result["udp_delta"]["lb"]["InErrors"] = 500
         self.assertEqual(qualify(result, cpus, 1000), [])
         self.assertEqual(result["cpu"]["core_s_per_million_completed"], 800)
         result["udp_delta"]["a"]["RcvbufErrors"] = 2
@@ -256,7 +259,7 @@ class BenchmarkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as output:
             directory = Path(output)
             (directory / "image-runtime.json").write_text("{}\n", encoding="utf-8")
-            trial = Trial(SimpleNamespace(image="test-image"), "ipvs", directory / "trial", [0, 1])
+            trial = Trial(SimpleNamespace(image="test-image"), "xdp", directory / "trial", [0, 1])
             with patch("benchmark.run", side_effect=fake_run), patch.object(Path, "write_text", fake_write):
                 with self.assertRaisesRegex(RuntimeError, "stop at first namespace move"):
                     trial.setup()
@@ -269,7 +272,7 @@ class BenchmarkTests(unittest.TestCase):
 
     def test_native_setup_readies_endpoint_programs_before_forwarding_without_generic_fallback(self):
         """<summary>Require native peer reception, scoped privileges, and successful attachment before priming.</summary>"""
-        for mode, failed_helper in (("ipvs", None), ("xdp", None), ("xdp-native", None),
+        for mode, failed_helper in (("nginx", None), ("xdp", None), ("xdp-native", None),
                                     ("xdp-native", "xdp-pass-a"), ("xdp-native", "lb")):
             with self.subTest(mode=mode, failed_helper=failed_helper), tempfile.TemporaryDirectory() as output:
                 root = Path(output)
@@ -310,6 +313,8 @@ class BenchmarkTests(unittest.TestCase):
                     commands.append((role, arguments))
                     if arguments[0] == "cat" and arguments[1].endswith("/rps_cpus"):
                         return cpu_mask(trial.roles[role])
+                    if arguments == ("cat", NGINX_CONFIG):
+                        return "proxy configuration from the frozen image\n"
                     return ""
 
                 def fake_spawn(role, name, arguments):
@@ -333,12 +338,22 @@ class BenchmarkTests(unittest.TestCase):
                     capabilities = {command[index + 1] for index, value in enumerate(command)
                                     if value == "--cap-add"}
                     expected = {"NET_ADMIN"}
-                    if role == "lb" or mode == "xdp-native":
+                    if (role == "lb" and mode != "nginx") or mode == "xdp-native":
                         expected.add("BPF")
                         self.assertIn("seccomp=unconfined", command)
-                    if role == "lb":
+                    else:
+                        self.assertNotIn("seccomp=unconfined", command)
+                    if role == "lb" and mode != "nginx":
                         expected.add("PERFMON")
                     self.assertEqual(capabilities, expected)
+                self.assertIn("net.ipv4.ip_forward=0", creates["lb"])
+                if mode == "nginx":
+                    command = creates["lb"]
+                    self.assertEqual(command[command.index("--user") + 1], "65534:65534")
+                    self.assertEqual(command[command.index("test-image") + 1:],
+                                     ["nginx", "-c", NGINX_CONFIG, "-e", "stderr", "-g", "daemon off;"])
+                    self.assertEqual((trial.directory / "nginx.conf").read_text(encoding="utf-8"),
+                                     "proxy configuration from the frozen image\n")
                 for command in links:
                     self.assertEqual(command.count("numrxqueues"), 2)
                     self.assertEqual(command.count("numtxqueues"), 2)
@@ -384,9 +399,39 @@ class BenchmarkTests(unittest.TestCase):
                     ("xdp-pass-a", "quit\n"), ("xdp-pass-generator", "quit\n"),
                 ])
 
+    def test_proxy_shutdown_captures_container_logs_and_reports_nonzero_exit(self):
+        """<summary>Stop the actual foreground NGINX service and retain diagnostics before removing its container.</summary>"""
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code), tempfile.TemporaryDirectory() as output:
+                trial = Trial(SimpleNamespace(), "nginx", Path(output) / "trial", [0, 1])
+                trial.containers["lb"] = {"Id": "owned-proxy"}
+                events = []
+
+                def fake_run(arguments):
+                    """<summary>Model only the owned proxy stop and exit-status inspection.</summary>"""
+                    if arguments == DOCKER + ["stop", "--time", "3", "owned-proxy"]:
+                        events.append("stop")
+                        return "owned-proxy\n"
+                    if arguments == DOCKER + ["inspect", "--format", "{{.State.ExitCode}}", "owned-proxy"]:
+                        return str(exit_code)
+                    raise AssertionError(f"Unexpected shutdown command: {arguments}")
+
+                with patch("benchmark.run", side_effect=fake_run), \
+                        patch("benchmark.subprocess.run",
+                              return_value=SimpleNamespace(stdout="", stderr="NGINX diagnostics\n")), \
+                        patch("benchmark.cleanup", side_effect=lambda token: events.append("cleanup")):
+                    if exit_code:
+                        with self.assertRaisesRegex(RuntimeError, "inspect nginx.log"):
+                            trial.close()
+                    else:
+                        trial.close()
+                self.assertEqual(events, ["stop", "cleanup"])
+                self.assertEqual((trial.directory / "nginx.log").read_text(encoding="utf-8"),
+                                 "NGINX diagnostics\n")
+
     def test_summary_keeps_native_and_generic_results_separate(self):
         """<summary>Do not merge different attachment modes into one XDP median or qualifying rate.</summary>"""
-        arguments = SimpleNamespace(rates=[1000], modes=["ipvs", "xdp-native", "xdp"],
+        arguments = SimpleNamespace(rates=[1000], modes=["nginx", "xdp-native", "xdp"],
                                     max_loss_pct=0.1, slo_us=1000)
         results = [{
             "mode": mode, "rate": 1000, "flags": [],
@@ -394,16 +439,16 @@ class BenchmarkTests(unittest.TestCase):
             "cpu": {"core_s_per_million_completed": cost,
                     "lb_core_s_per_million_completed": None if mode == "xdp-native" else cost / 2,
                     "vm_core_s_per_million_completed": cost},
-        } for mode, cost in (("ipvs", 10), ("xdp-native", 8), ("xdp", 20))]
+        } for mode, cost in (("nginx", 10), ("xdp-native", 8), ("xdp", 20))]
         with tempfile.TemporaryDirectory() as output:
             root = Path(output)
             write_summary(root, results, arguments)
             summary = json.loads((root / "summary.json").read_text(encoding="utf-8"))
         self.assertEqual([(row["mode"], row["core_s_per_million_completed"])
                           for row in summary["median_trials"]],
-                         [("ipvs", 10), ("xdp-native", 8), ("xdp", 20)])
+                         [("nginx", 10), ("xdp-native", 8), ("xdp", 20)])
         self.assertEqual(summary["highest_tested_qualifying_rps"],
-                         {"ipvs": 1000, "xdp-native": 1000, "xdp": 1000})
+                         {"nginx": 1000, "xdp-native": 1000, "xdp": 1000})
         self.assertIsNone(summary["median_trials"][1]["lb_core_s_per_million_completed"])
 
 

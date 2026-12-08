@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""<summary>Compare container-backed IPVS/NAT, generic XDP, and native veth XDP on one Linux VM.</summary>"""
+"""<summary>Compare an NGINX UDP proxy application with native and generic veth XDP on one Linux VM.</summary>"""
 
 import argparse
 from collections import Counter
@@ -23,7 +23,8 @@ from lab import MARKER, PORTS, disable_offloads
 ROOT = Path(__file__).resolve().parent
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 LABEL = "ebpf.project10.benchmark"
-MODES = ("ipvs", "xdp-native", "xdp")
+MODES = ("nginx", "xdp-native", "xdp")
+NGINX_CONFIG = "/etc/nginx/p10-benchmark.conf"
 COUNT_FIELDS = (
     "sent", "received", "duplicates", "invalid",
     "tx_drops", "missed_schedule", "rtt_sum_ns", "rtt_overflow",
@@ -249,8 +250,8 @@ class Trial:
         save(directory / "resources.json", {"token": self.token, "label": LABEL})
 
     def execute(self, role, *arguments):
-        """<summary>Execute only in an immutable container ID created for this trial.</summary>"""
-        return run(DOCKER + ["exec", self.containers[role]["Id"], *arguments])
+        """<summary>Use root for owned network setup even when the proxy container runs unprivileged.</summary>"""
+        return run(DOCKER + ["exec", "--user", "0", self.containers[role]["Id"], *arguments])
 
     def spawn(self, role, name, arguments):
         """<summary>Capture one owned Docker-exec helper's output without pipe-buffer deadlocks.</summary>"""
@@ -281,15 +282,20 @@ class Trial:
                 "--label", f"{LABEL}={self.token}", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
                 "--cpuset-cpus", ",".join(map(str, cpus)), "--ulimit", "nofile=4096:4096",
             ]
-            if role == "lb" or self.mode == "xdp-native":
+            if (role == "lb" and self.mode != "nginx") or self.mode == "xdp-native":
                 command += ["--cap-add", "BPF", "--security-opt", "seccomp=unconfined"]
             if role == "lb":
-                # The verifier requires PERFMON for packet-pointer subtraction.
-                command += ["--cap-add", "PERFMON",
-                            "--sysctl", f"net.ipv4.ip_forward={int(self.mode == 'ipvs')}"]
+                command += ["--sysctl", "net.ipv4.ip_forward=0"]
+                if self.mode != "nginx":
+                    # The verifier requires PERFMON for packet-pointer subtraction.
+                    command += ["--cap-add", "PERFMON"]
+                else:
+                    command += ["--user", "65534:65534"]
             command += [self.args.image]
             if role in ("a", "b"):
                 command += ["bench_io", "server"]
+            elif role == "lb" and self.mode == "nginx":
+                command += ["nginx", "-c", NGINX_CONFIG, "-e", "stderr", "-g", "daemon off;"]
             identifier = run(command).strip()
             self.containers[role] = json.loads(
                 run(DOCKER + ["inspect", "--type", "container", identifier]))[0]
@@ -301,10 +307,11 @@ class Trial:
                 save(self.directory.parent / "image-runtime.json", {
                     "image_id": self.args.image,
                     "binary_sha256": self.execute(
-                        role, "sha256sum", "/usr/local/bin/xdp_lb", "/usr/local/bin/bench_io"),
+                        role, "sha256sum", "/usr/local/bin/xdp_lb", "/usr/local/bin/bench_io",
+                        "/usr/sbin/nginx"),
                     "runtime_packages": self.execute(
                         role, "dpkg-query", "-W", "libc6", "libbpf1", "iproute2",
-                        "ethtool", "ipvsadm", "util-linux"),
+                        "ethtool", "nginx", "libnginx-mod-stream", "util-linux"),
                 })
 
         link_settings = []
@@ -334,7 +341,7 @@ class Trial:
                 self.execute(target, "ip", "link", "set", old, "name", device)
                 self.execute(target, "ip", "link", "set", device,
                              "address", hardware, "alias", MARKER, "mtu", "1500")
-                disable_offloads(DOCKER + ["exec", self.containers[target]["Id"]], device)
+                disable_offloads(DOCKER + ["exec", "--user", "0", self.containers[target]["Id"]], device)
                 self.execute(target, "ip", "address", "add", address, "dev", device)
                 self.execute(target, "ip", "link", "set", "lo", "up")
                 self.execute(target, "ip", "link", "set", device, "up")
@@ -357,11 +364,9 @@ class Trial:
         for role in ("a", "b"):
             if "READY" not in run(DOCKER + ["logs", self.containers[role]["Id"]]).splitlines():
                 raise RuntimeError(f"Backend {role} failed to become ready")
-        if self.mode == "ipvs":
-            self.execute("lb", "ipvsadm", "-A", "-u", "198.18.0.100:9090", "-s", "rr")
-            for address in ("198.18.1.2:9090", "198.18.2.2:9090"):
-                self.execute("lb", "ipvsadm", "-a", "-u", "198.18.0.100:9090",
-                             "-r", address, "-m")
+        if self.mode == "nginx":
+            (self.directory / "nginx.conf").write_text(
+                self.execute("lb", "cat", NGINX_CONFIG), encoding="utf-8")
         else:
             if self.mode == "xdp-native":
                 for role in ("generator", "a", "b"):
@@ -373,7 +378,7 @@ class Trial:
             process, _ = self.spawn("lb", "lb", ["xdp_lb", "--benchmark"] +
                                     (["--native"] if self.mode == "xdp-native" else []))
             self.loaders.append(("lb", process))
-        # Serial priming gives IPVS round-robin a deterministic consecutive-port
+        # Serial priming gives NGINX round-robin a deterministic consecutive-port
         # order before multiple generator workers touch those same tuples.
         self.execute("generator", "taskset", "-c", str(roles["generator"][0]), "bench_io", "prime",
                      str(self.args.flows), "40000", str(self.args.payload))
@@ -393,7 +398,7 @@ class Trial:
             workers.append((process, path))
             offset += flows
         udp_before = {role: udp_stats(self.execute(role, "cat", "/proc/net/snmp"))
-                      for role in ("generator", "a", "b")} if measure else {}
+                      for role in ("generator", "lb", "a", "b")} if measure else {}
         activity_before = read_kernel_activity(self.cpus) if measure else None
         before = read_cpu() if measure else None
         started = time.monotonic_ns() + 100_000_000
@@ -420,7 +425,7 @@ class Trial:
         return result
 
     def close(self):
-        """<summary>Ask the owned XDP loader to detach, then clean only this trial even on failure.</summary>"""
+        """<summary>Stop owned forwarders/services, retain their logs, and clean only this trial even on failure.</summary>"""
         errors = []
         # Stop forwarding before removing the receive programs it redirects to.
         for name, process in reversed(self.loaders):
@@ -432,7 +437,7 @@ class Trial:
                     errors.append(f"XDP loader failed; inspect {name}.log")
             except (OSError, subprocess.TimeoutExpired) as error:
                 errors.append(f"XDP shutdown failed for {name}: {error}")
-        for role in ("a", "b"):
+        for role in (("lb", "a", "b") if self.mode == "nginx" else ("a", "b")):
             if role not in self.containers:
                 continue
             identifier = self.containers[role]["Id"]
@@ -440,14 +445,15 @@ class Trial:
                 run(DOCKER + ["stop", "--time", "3", identifier])
                 logs = subprocess.run(DOCKER + ["logs", identifier], text=True,
                                       capture_output=True, check=True, timeout=30)
-                (self.directory / f"backend-{role}.log").write_text(
+                log_name = "nginx.log" if role == "lb" else f"backend-{role}.log"
+                (self.directory / log_name).write_text(
                     logs.stdout + logs.stderr, encoding="utf-8")
                 code = int(run(DOCKER + ["inspect", "--format", "{{.State.ExitCode}}", identifier]))
                 if code != 0:
-                    errors.append(f"Backend {role} exited {code}; inspect backend-{role}.log")
+                    errors.append(f"Service {role} exited {code}; inspect {log_name}")
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
-                errors.append(f"Backend {role} shutdown failed: {detail}")
+                errors.append(f"Service {role} shutdown failed: {detail}")
         try:
             cleanup(self.token)
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
@@ -494,6 +500,9 @@ def qualify(result, cpus, rate):
         if result["cpu"]["per_cpu"][f"cpu{cpu}"]["steal_pct"] >= 1:
             flags.append(f"CPU {cpu} steal >=1%; virtualization noise")
     for role, counters in result["udp_delta"].items():
+        # Proxy socket drops are LB-capacity outcomes, not endpoint disqualifiers.
+        if role == "lb":
+            continue
         for field in ("InErrors", "RcvbufErrors", "SndbufErrors"):
             if counters[field]:
                 flags.append(f"{role} UDP {field}={counters[field]}; endpoint bottleneck/error")
@@ -560,8 +569,8 @@ def main():
     experiment = actions.add_parser("run")
     experiment.add_argument("--image", default="p10-benchmark:local")
     experiment.add_argument("--output", type=Path)
-    experiment.add_argument("--modes", default="ipvs,xdp",
-                            help="Comma-separated ipvs,xdp-native,xdp (xdp is legacy generic/SKB mode)")
+    experiment.add_argument("--modes", default="nginx,xdp-native",
+                            help="Comma-separated nginx,xdp-native,xdp (xdp is generic/SKB mode)")
     experiment.add_argument(
         "--cpus", help="2..11 CPU IDs: with 2, endpoints share the first and LB uses the second; "
         "with 3, generator/LB/shared backends; with 4+, last three are LB/A/B")
@@ -610,8 +619,6 @@ def main():
             or not math.isfinite(args.max_loss_pct) or not 0 <= args.max_loss_pct < 100):
         raise ValueError("Invalid load settings: need at least one flow per generator and <=1024 flows, "
                          "1000..5000000 PPS, 1..300 seconds, and valid thresholds")
-    if not Path("/sys/module/ip_vs").exists() or not Path("/sys/module/ip_vs_rr").exists():
-        raise RuntimeError("Load baseline modules first: sudo modprobe ip_vs; sudo modprobe ip_vs_rr")
     image = json.loads(run(DOCKER + ["image", "inspect", args.image]))[0]
     # Freeze the tag to its content-addressed image for the whole experiment.
     args.image = image["Id"]
@@ -619,7 +626,8 @@ def main():
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     sources = ("benchmark.py", "lab.py", "Makefile", "xdp_lb.c", "xdp_lb.h",
-               "xdp_lb.bpf.c", "checksum_math.h", "benchmark/bench_io.c", "benchmark/Dockerfile")
+               "xdp_lb.bpf.c", "checksum_math.h", "benchmark/bench_io.c", "benchmark/Dockerfile",
+               "benchmark/nginx.conf")
     manifest = {
         "settings": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         "kernel": platform.release(), "architecture": platform.machine(), "cpus": cpus,
@@ -661,9 +669,6 @@ def main():
                     result.update({"mode": mode, "rate": rate, "repetition": repetition + 1,
                                    "xdp_mode": {"xdp": "generic", "xdp-native": "native"}.get(mode)})
                     result["flags"] = qualify(result, cpus, rate)
-                    if mode == "ipvs":
-                        (directory / "ipvs.txt").write_text(
-                            trial.execute("lb", "ipvsadm", "-Ln", "--stats", "--exact"), encoding="utf-8")
                     save(directory / "trial.json", result)
                     results.append(result)
                 finally:

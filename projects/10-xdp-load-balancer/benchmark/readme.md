@@ -1,4 +1,4 @@
-# Container-backed IPVS versus native and generic veth XDP
+# Container-backed NGINX UDP proxy versus XDP
 
 This is a **single-VM UDP forwarding experiment**, not evidence that XDP is
 automatically faster or that a production application's bottleneck is its LB.
@@ -15,15 +15,19 @@ Docker generator -- veth -- Docker LB namespace -- veth -- Docker backend A
 
 All containers use `--network none`: no Docker bridge, published ports, external
 traffic, host routes, or host firewall/forwarding changes. The balancer is either
-Linux **IPVS round-robin/NAT**, **native/driver veth XDP**, or **generic/SKB XDP**.
-All preserve client source addresses and reverse-NAT replies to the VIP.
-This does not compare against a userspace proxy or measure physical-NIC line rate.
+an **NGINX userspace UDP proxy application**, **native/driver veth XDP**, or
+**generic/SKB XDP**. Every mode exposes the same VIP to the client and uses the
+same backend containers. NGINX receives and sends datagrams through userspace
+sockets; XDP rewrites and redirects packets in the kernel.
+This measures a UDP transport proxy, not HTTP routing or physical-NIC line rate.
 Native veth XDP is still software: normal socket senders initially create SKBs,
 unlike a physical NIC's pre-SKB native-XDP receive path.
 
-Mode names are `ipvs`, `xdp-native`, and `xdp` (the existing generic/SKB mode).
-Use `--modes ipvs,xdp-native,xdp` to include both XDP paths as distinct controls.
-Without `--modes`, the legacy `ipvs,xdp` pair is retained for compatibility.
+Mode names are `nginx`, `xdp-native`, and `xdp` (generic/SKB mode).
+The default is **`nginx,xdp-native`**. Use `--modes nginx,xdp-native,xdp` to
+include generic XDP as an additional control. IPVS is no longer a benchmark
+mode: earlier IPVS results compare kernel paths, not the intended application
+baseline. Existing result files are retained, but do not mix those baselines.
 
 ## Prerequisites and build
 
@@ -35,19 +39,19 @@ Do not install Docker if it is already present; its installation is outside this
 ```bash
 cd /home/ericodoom/eBPF-experiments/projects/10-xdp-load-balancer
 sudo apt update
-sudo apt install python3 iproute2 kmod
-sudo modprobe ip_vs
-sudo modprobe ip_vs_rr
+sudo apt install python3 iproute2
 sudo docker --host unix:///var/run/docker.sock build \
   -f benchmark/Dockerfile -t p10-benchmark:local .
 ```
 
-Loading IPVS modules is host-wide and explicit; the harness does not unload them.
-Image compilation/dependencies live in a Debian 13 container build, not your host
-toolchain. Debian supplies standalone `bpftool`; this avoids Ubuntu's kernel-tools
+No IPVS modules or host NGINX installation are needed; already loaded modules
+are left untouched. Image compilation/dependencies live in a Debian 13 container
+build, not your host toolchain. Debian supplies standalone `bpftool`; this avoids Ubuntu's kernel-tools
 wrapper depending on the exact running Azure kernel version.
-The image includes the same XDP source/loader plus `bench_io`; nothing is published.
-Rebuild after changing C, headers, the Makefile, or Dockerfile.
+The image includes NGINX and its stream module, the XDP loader, and `bench_io`;
+nothing is published. The build validates the proxy configuration as its
+unprivileged runtime UID. Rebuild after changing C, headers, the Makefile,
+Dockerfile, or `benchmark/nginx.conf`.
 Changing only the Python harness, tests or documentation does not require an image rebuild.
 
 Focused checks, **when you choose to run them**:
@@ -59,42 +63,42 @@ make check
 
 `make check` uses the existing host checksum-test toolchain. If not installed,
 the Docker build compiles both new native code and the loader; Python tests need
-only Python. Neither unit test command validates live BPF loading or IPVS forwarding.
+only Python. Neither unit test command validates live BPF loading or proxy forwarding.
 
 ## First live run
 
-A short three-mode smoke experiment verifies setup, forwarding, data
+A short paired smoke experiment verifies setup, forwarding, data
 integrity, measurement export, and cleanup before the larger sweep:
 
 ```bash
-sudo python3 benchmark.py run --modes ipvs,xdp-native,xdp \
+sudo python3 benchmark.py run \
   --rates 10000 --seconds 2 --warmup 1 --repeats 1
 ```
 
 Then the full experiment:
 
 ```bash
-sudo python3 benchmark.py run --modes ipvs,xdp-native,xdp
+sudo python3 benchmark.py run
 ```
 
 Defaults: **128 flows**, **64-byte UDP payload**, 64-message batching,
 3-second warmup, 10-second measured send phase, **three repetitions** at
-10k, 50k, 100k, 250k and 500k requests/second **per mode**. The three-mode command
-above makes 45 measured runs; the legacy default pair makes 30.
+10k, 50k, 100k, 250k and 500k requests/second **per mode**. The default pair makes
+30 measured runs; explicitly selecting all three modes makes 45.
 Actual rates may be lower; that is reported, not assumed away. Expect several
 minutes including repeated container/network setup.
 
 Each measurement has fresh containers/namespaces and LB state. Serial priming
 opens every tuple in source-port order, then warmup and measurement reuse the
 same tuples. This keeps all state below the 4096-entry XDP capacity and prevents
-IPVS scheduling order from depending on concurrent worker startup.
-Backend assignment is fixed once primed: round-robin in IPVS, parity in XDP.
+NGINX scheduling order from depending on concurrent worker startup.
+Backend assignment is fixed once primed: round-robin sessions in NGINX, parity in XDP.
 Consecutive ports balance both backends; backend namespace counters show actual
 distribution. Every priming exchange verifies payload and the translated VIP
 return endpoint before measurement begins.
 
 The requested mode order rotates one position per repetition. For three modes,
-each starts once across three repeats; the legacy pair still alternates its order.
+each starts once across three repeats; the default pair alternates its order.
 Keep this VM otherwise quiet; no script can eliminate noisy neighbors on its
 physical host. VM CPU steal is captured and flagged.
 
@@ -109,7 +113,7 @@ the number selected:
 | 3 | First CPU: generator; second CPU: LB; third CPU: both backends |
 | 4 or more | Last three CPUs: LB, backend A, backend B; earlier CPUs: generator workers |
 
-On two-CPU `specter`, the existing smoke command works without extra options.
+On a two-CPU VM, the smoke command works without extra options.
 Explicit placement is also available:
 
 ```bash
@@ -118,8 +122,9 @@ sudo python3 benchmark.py run --cpus 0,1 --rates 10000 --seconds 2 --warmup 1 --
 
 All modes use the same shared-endpoint placement and RPS masks. CPU 0's cost
 combines generation, backend application work and their kernel paths; it is
-counted **once**, not once per container. CPU 1 still provides a separate LB
-CPU-cost estimate. Near-saturation of the shared endpoint CPU is flagged once.
+counted **once**, not once per container. CPU 1 provides an LB-CPU cost estimate
+for NGINX/generic mode; native work is not isolated there, as explained below.
+Near-saturation of the shared endpoint CPU is flagged once.
 This permits matched-load total CPU/RTT comparisons, but endpoint contention can limit
 throughput before the LB. Do not interpret that ceiling as isolated LB capacity.
 Start with the smoke run and inspect flags before increasing rates.
@@ -142,11 +147,12 @@ ARP expiry from timed runs. Each link end explicitly has one RX queue and one
 TX queue, so the configured `rx-0` RPS mask covers all receive queues.
 Addressing, masks and offloads are
 common controls; the forwarding/delivery paths intentionally differ by mode.
-IP forwarding is enabled **only inside the IPVS LB namespace**;
-it remains disabled inside the XDP LB namespace.
+IP forwarding is explicitly **disabled in every LB namespace**: NGINX proxies
+through local sockets and XDP implements its own forwarding.
 
-Pinning the userspace LB loader would not pin forwarding work. For IPVS/generic
-XDP, RPS steers LB ingress to the LB CPU and endpoint ingress to its assigned CPU(s).
+The NGINX application runs on the assigned LB CPU. Pinning the XDP loader does
+not pin forwarding work. For NGINX/generic XDP, RPS steers LB ingress to the LB
+CPU and endpoint ingress to its assigned CPU(s).
 **Native XDP runs in veth NAPI before RPS**, so its forwarding work may execute
 on other selected CPUs. Native trials therefore report the LB-only normalized
 cost as unavailable (`null`); compare selected/whole-VM CPU costs and inspect
@@ -158,8 +164,8 @@ work across the three paths.
 The XDP loader's `--benchmark` mode suppresses periodic map scans while retaining
 normal `quit`/signal shutdown and final counters.
 
-Containers drop all capabilities except NET_ADMIN for owned network setup; the
-LB additionally gets BPF/PERFMON and unconfined seccomp to load BPF. In native
+Containers drop all capabilities except NET_ADMIN for owned network setup.
+Only XDP LB containers additionally get BPF/PERFMON and unconfined seccomp. In native
 mode only, the three endpoints also get BPF and unconfined seccomp for their
 minimal XDP_PASS loaders; PERFMON remains LB-only. The Linux
 verifier requires PERFMON for the existing packet-pointer subtraction used to
@@ -170,6 +176,37 @@ while they are still in the host namespace, then read back and verified after
 the devices move into their containers. No sysfs mount/remount is needed;
 host mount options are unchanged and Docker's `/sys` stays read-only.
 These are trusted lab programs, not a way to run untrusted images safely.
+
+## NGINX application baseline
+
+The LB container's foreground PID 1 is an NGINX master with **one worker**,
+running as UID/GID 65534 on the assigned LB CPU. It is an actual userspace
+stream/UDP proxy, not IPVS or another kernel forwarding implementation.
+It receives no BPF/PERFMON capabilities or unconfined-seccomp exception.
+Owned network-setup commands explicitly use root through Docker exec; the
+NGINX service remains unprivileged.
+
+`benchmark/nginx.conf` loads Debian's stream module, listens on UDP 9090, and
+round-robins new sessions across the two backend addresses. The wildcard
+listener can start before veth setup; the client still targets the VIP, and
+serial priming verifies each reply's VIP source and payload before load starts.
+`proxy_requests 0`, unlimited responses, and a one-hour idle timeout retain
+the same sessions across priming, warmup and measurement. There is no
+per-packet access logging or automatic upstream failover.
+
+**Source-address semantics differ intentionally:** NGINX opens upstream sockets,
+so backends see the LB's backend-facing address and an upstream source port.
+XDP preserves the original client address/port. NGINX relays replies back to the
+client; XDP reverse-translates them. Both present the same client-visible
+request/reply service, but this is not a transparent-source proxy comparison.
+
+Each proxy trial saves its actual image configuration as `nginx.conf`, package
+versions/binary hashes in `image-runtime.json`, and shutdown/error diagnostics
+as `nginx.log`. Cleanup stops the foreground proxy and checks its exit status
+before removing its owned container. Raw `udp_delta.lb` counters include proxy
+socket errors/drops. Those are LB-capacity outcomes, not generator/backend
+disqualification flags; application reply loss and the SLO still determine
+whether a rate qualifies.
 
 ## Native veth XDP
 
@@ -191,7 +228,7 @@ After rebuilding the image, the eight-CPU VM's matched 50k comparison is:
 
 ```bash
 sudo python3 benchmark.py run --cpus 0,1,2,3,4,5,6,7 \
-  --modes ipvs,xdp-native,xdp --rates 50000 --seconds 20 --warmup 3 --repeats 3
+  --modes nginx,xdp-native,xdp --rates 50000 --seconds 20 --warmup 3 --repeats 3
 ```
 
 The summary keeps `xdp-native` and `xdp` separate. Native mode changes veth
@@ -210,7 +247,8 @@ Results persist under `bench-results/TIMESTAMP/`:
 | `image-runtime.json` | Actual image binary hashes and selected runtime package versions |
 | `rN-RATE-MODE/trial.json` | Raw worker histograms/counts, merged metrics, per-CPU accounting, endpoint UDP-counter deltas and flags |
 | Trial `links.json` | Verified offloads and RPS masks for all six links |
-| Trial `lb.log` / `ipvs.txt` | Verified XDP attachment IDs/mode and final diagnostics / IPVS counters |
+| XDP trial `lb.log` | Verified XDP attachment IDs/mode and final diagnostics |
+| Proxy trial `nginx.conf`, `nginx.log` | Actual image proxy configuration and service diagnostics |
 | Native trial `xdp-pass-*.log` | Verified endpoint native-XDP attachment IDs and helper lifecycle |
 | Trial `backend-*.log` | Echo-server lifecycle and cumulative counts |
 | Trial `resources.json` | Unique ownership token for interrupted-run cleanup |
@@ -251,7 +289,7 @@ still need investigation; clean flags are not proof that the LB is the bottlenec
 loss <=0.1%, and p99 upper bound <=1000us by default. It is the highest **tested**
 passing point, not measured maximum capacity. If all rates pass, increase the
 sweep; if the generator/backends saturate first, lower the offered rate or address those limits before
-claiming an XDP benefit. Generic XDP can lose to IPVS.
+claiming an XDP benefit. Neither XDP mode is assumed to beat the proxy.
 
 Example longer high-rate experiment, after inspecting the first results:
 
@@ -287,8 +325,8 @@ sudo perf record -a -C 0,1,2,3,4,5,6,7 -e cpu-clock:k -F 199 \
   python3 benchmark.py run --output "$profile" --cpus 0,1,2,3,4,5,6,7 \
     --rates 50000 --seconds 20 --warmup 3 --repeats 1
 sudo python3 benchmark.py profile-report "$profile" --data "${profile}.data"
-head -n 70 "$profile/r1-50000-ipvs/perf-kernel.txt"
-head -n 70 "$profile/r1-50000-xdp/perf-kernel.txt"
+head -n 70 "$profile/r1-50000-nginx/perf-kernel.txt"
+head -n 70 "$profile/r1-50000-xdp-native/perf-kernel.txt"
 ```
 
 `cpu-clock:k` samples kernel execution without requiring virtualized hardware
@@ -309,7 +347,9 @@ Report percentages are distributions
 within that profile, **not busy core-seconds per request**; idle, profiler and
 unrelated host activity can appear. Interpret hotspots alongside that trial's
 completed-request counts, per-CPU busy costs and flags. These kernel-only profiles
-do not explain userspace time. Keep any recorder/report warnings about lost samples,
+do not explain NGINX userspace time. To include it, record `-e cpu-clock` instead
+of `-e cpu-clock:k`; reports retain the historical `perf-kernel.txt` filename
+but include the recorded userspace events too. Keep any recorder/report warnings about lost samples,
 throttling or unresolved symbols; an incomplete profile is not proof of absence.
 Profiling adds overhead, so use the earlier unprofiled repeats as the performance
 baseline. No forwarding changes, global sysctl changes or extra container
@@ -321,8 +361,8 @@ without running any more traffic. For the most recent capture:
 ```bash
 data=$(ls -t bench-results/cpu-profile-*.data | head -n 1)
 sudo python3 benchmark.py profile-report "${data%.data}" --data "$data"
-head -n 70 "${data%.data}/r1-50000-ipvs/perf-kernel.txt"
-head -n 70 "${data%.data}/r1-50000-xdp/perf-kernel.txt"
+head -n 70 "${data%.data}/r1-50000-nginx/perf-kernel.txt"
+head -n 70 "${data%.data}/r1-50000-xdp-native/perf-kernel.txt"
 ```
 
 For a dispatch/scheduling follow-up, each new measured `trial.json` also includes
@@ -355,13 +395,14 @@ for path in sorted(Path(sys.argv[1]).glob("*/trial.json")):
 PY
 ```
 
-Only the Python harness changes; no Docker image rebuild is required.
+Collecting these counters needs no additional image changes; use the current
+benchmark image built above.
 
 ## Cleanup
 
 Normal completion, errors and Ctrl+C attempt cleanup. No container/image prune,
 host process-name kill, global sysctl update, or removal of another lab is used.
-The loader quits/detaches before the backend containers stop. Only exact
+XDP loaders detach, or the NGINX service stops, before the backend containers stop. Only exact
 containers carrying the current trial's random ownership label and validated
 temporary veth remnants are removed.
 
@@ -370,7 +411,7 @@ leftover trial, use its **actual printed path**, for example:
 
 ```bash
 sudo python3 benchmark.py cleanup \
-  bench-results/20260720-120000/r1-10000-ipvs
+  bench-results/20260720-120000/r1-10000-nginx
 ```
 
 The helper validates ownership and does not kill unrelated containers. Result

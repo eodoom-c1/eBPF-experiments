@@ -9,7 +9,11 @@ RUN make benchmark
 
 FROM debian:trixie-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    libbpf1 iproute2 ethtool ipvsadm util-linux \
+    libbpf1 iproute2 ethtool nginx libnginx-mod-stream util-linux \
     && rm -rf /var/lib/apt/lists
 COPY --from=builder /source/build/xdp_lb /source/build/bench_io /usr/local/bin/
+COPY benchmark/nginx.conf /etc/nginx/p10-benchmark.conf
+USER 65534:65534
+RUN nginx -t -c /etc/nginx/p10-benchmark.conf -e stderr
+USER root
 CMD ["sleep", "infinity"]
