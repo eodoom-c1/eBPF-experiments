@@ -216,7 +216,8 @@ class Trial:
                 "--cpuset-cpus", ",".join(map(str, cpus)), "--ulimit", "nofile=4096:4096",
             ]
             if role == "lb":
-                command += ["--cap-add", "BPF",
+                # The verifier requires PERFMON for packet-pointer subtraction.
+                command += ["--cap-add", "BPF", "--cap-add", "PERFMON",
                             "--security-opt", "seccomp=unconfined",
                             "--sysctl", f"net.ipv4.ip_forward={int(self.mode == 'ipvs')}"]
             command += [self.args.image]

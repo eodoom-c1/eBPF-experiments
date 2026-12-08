@@ -121,9 +121,10 @@ class BenchmarkTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             udp_stats("Udp: InDatagrams RcvbufErrors\nUdp: 90\n")
 
-    def test_setup_writes_both_rps_masks_before_moving_the_veth_pair(self):
-        """<summary>Avoid Docker's read-only sysfs by configuring owned queues before namespace migration.</summary>"""
+    def test_setup_scopes_lb_privileges_and_sets_rps_before_namespace_moves(self):
+        """<summary>Give only the LB its verifier privileges and set RPS before Docker's read-only sysfs applies.</summary>"""
         events = []
+        capabilities = {}
         original_write = Path.write_text
 
         def fake_write(path, text, *arguments, **keywords):
@@ -136,7 +137,10 @@ class BenchmarkTests(unittest.TestCase):
         def fake_run(arguments):
             """<summary>Simulate container creation and stop at the first network-namespace move.</summary>"""
             if arguments[:len(DOCKER) + 1] == DOCKER + ["run"]:
-                return arguments[arguments.index("--name") + 1].rsplit("-", 1)[1]
+                role = arguments[arguments.index("--name") + 1].rsplit("-", 1)[1]
+                capabilities[role] = {arguments[index + 1] for index, value in enumerate(arguments)
+                                      if value == "--cap-add"}
+                return role
             if arguments[:len(DOCKER) + 1] == DOCKER + ["inspect"]:
                 return json.dumps([{"Id": arguments[-1], "State": {"Pid": 123, "Running": True}}])
             if arguments[:3] == ["ip", "link", "add"]:
@@ -156,6 +160,9 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([event[0] for event in events], ["rps", "rps", "move"])
         self.assertEqual([event[2] for event in events[:2]], ["2", "1"])
         self.assertNotEqual(events[0][1], events[1][1])
+        self.assertEqual(capabilities["lb"], {"NET_ADMIN", "BPF", "PERFMON"})
+        for role in ("generator", "a", "b"):
+            self.assertEqual(capabilities[role], {"NET_ADMIN"})
 
 
 if __name__ == "__main__":

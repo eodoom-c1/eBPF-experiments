@@ -143,8 +143,11 @@ The XDP loader's `--benchmark` mode suppresses periodic map scans while retainin
 normal `quit`/signal shutdown and final counters.
 
 Containers drop all capabilities except NET_ADMIN for owned network setup; the
-LB additionally gets BPF and unconfined seccomp to load BPF. It is not a
-`--privileged` container. RPS is configured only on the newly created veth queues
+LB additionally gets BPF/PERFMON and unconfined seccomp to load BPF. The Linux
+verifier requires PERFMON for the existing packet-pointer subtraction used to
+calculate frame length; this is not perf-event sampling. These extra privileges
+are not granted to the generator or backends. The LB is not a `--privileged`
+container. RPS is configured only on the newly created veth queues
 while they are still in the host namespace, then read back and verified after
 the devices move into their containers. No sysfs mount/remount is needed;
 host mount options are unchanged and Docker's `/sys` stays read-only.
