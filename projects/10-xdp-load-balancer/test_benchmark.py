@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 from benchmark import (
     COUNT_FIELDS, DOCKER, Trial, aggregate, cpu_cost, cpu_mask, cpu_roles, qualify, quantile, udp_stats,
+    write_cpu_profiles,
 )
 
 
@@ -47,11 +49,70 @@ class BenchmarkTests(unittest.TestCase):
         after = (2_000_000_000, {"cpu": [10, 5, 20, 100, 25, 5, 10, 25, 8, 2],
                                "cpu3": [10, 5, 20, 100, 25, 5, 10, 25, 8, 2]})
         result = cpu_cost(before, after, [3], 100)
+        self.assertEqual(result["window_start_ns"], before[0])
+        self.assertEqual(result["window_end_ns"], after[0])
         self.assertAlmostEqual(result["selected_busy_s"], 0.5)
         self.assertAlmostEqual(result["per_cpu"]["cpu3"]["busy_pct"], 25)
         self.assertAlmostEqual(result["per_cpu"]["cpu3"]["steal_pct"], 12.5)
         with self.assertRaises(RuntimeError):
             cpu_cost(after, (3_000_000_000, before[1]), [3], 100)
+
+    def test_cpu_profiles_filter_each_mode_to_its_exact_measurement_window(self):
+        """<summary>Exclude setup/warmup and preserve nanoseconds without float rounding or mixing modes.</summary>"""
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            windows = [
+                (123_456_789_000_000_001, 123_456_799_000_000_002),
+                (123_456_899_000_000_003, 123_456_909_000_000_004),
+            ]
+            for mode, (start, end) in zip(("ipvs", "xdp"), windows):
+                directory = root / f"r1-50000-{mode}"
+                directory.mkdir()
+                (directory / "trial.json").write_text(json.dumps({
+                    "cpu": {"window_start_ns": start, "window_end_ns": end},
+                    "traffic": {"received": 500000},
+                }), encoding="utf-8")
+            with patch("benchmark.subprocess.run") as report:
+                write_cpu_profiles(root, root / "capture.data")
+            self.assertEqual(report.call_count, 2)
+            for call, mode, expected in zip(report.call_args_list, ("ipvs", "xdp"), (
+                "123456789.000000001,123456799.000000002",
+                "123456899.000000003,123456909.000000004",
+            )):
+                command = call.args[0]
+                self.assertEqual(command[command.index("--time") + 1], expected)
+                self.assertEqual(command[command.index("--input") + 1], str(root / "capture.data"))
+                self.assertIn("cpu,symbol", command)
+                self.assertTrue(call.kwargs["check"])
+                self.assertIn("completed requests: 500000",
+                              (root / f"r1-50000-{mode}" / "perf-kernel.txt").read_text())
+
+    def test_cpu_profiles_reject_missing_windows_and_surface_perf_failure(self):
+        """<summary>Never substitute an entire mixed-mode recording for missing phase timestamps.</summary>"""
+        with tempfile.TemporaryDirectory() as output:
+            root = Path(output)
+            with self.assertRaisesRegex(ValueError, "No trial.json"):
+                write_cpu_profiles(root, root / "capture.data")
+            directory = root / "r1-50000-xdp"
+            directory.mkdir()
+            path = directory / "trial.json"
+            path.write_text(json.dumps({"cpu": {}}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "lacks profile timestamps"):
+                write_cpu_profiles(root, root / "capture.data")
+            for start, end in ((1, 1), (2, 1), (-1, 1)):
+                path.write_text(json.dumps({
+                    "cpu": {"window_start_ns": start, "window_end_ns": end},
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid measurement timestamps"):
+                    write_cpu_profiles(root, root / "capture.data")
+            path.write_text(json.dumps({
+                "cpu": {"window_start_ns": 1, "window_end_ns": 2},
+                "traffic": {"received": 1},
+            }), encoding="utf-8")
+            with patch("benchmark.subprocess.run",
+                       side_effect=subprocess.CalledProcessError(1, ["perf", "report"])):
+                with self.assertRaisesRegex(RuntimeError, "perf report failed; inspect"):
+                    write_cpu_profiles(root, root / "capture.data")
 
     def test_rps_masks_span_kernel_32_bit_groups(self):
         """<summary>Logical CPUs above 31 must not be encoded as an ungrouped/truncated mask.</summary>"""

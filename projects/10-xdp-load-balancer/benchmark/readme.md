@@ -189,9 +189,10 @@ it is not a pooled cross-trial percentile.
 CPU costs are **busy core-seconds per million completed requests**, for selected
 role CPUs, the LB CPU, and the whole VM separately. Busy excludes idle, iowait
 and steal. The host sampling window includes the synchronized start lead,
-send phase, bounded drain, and native result reporting. Its actual duration is
-saved. All work on sampled CPUs counts, including unrelated background work;
-the LB-CPU number is a placement-based estimate, not exact function attribution.
+send phase, bounded drain, and native result reporting. Its actual duration and
+CLOCK_MONOTONIC start/end nanoseconds are saved. All work on sampled CPUs counts,
+including unrelated background work; the LB-CPU number is a placement-based
+estimate, not exact function attribution.
 
 Flags identify an achieved offered rate below 98% of target, endpoint UDP errors,
 near-saturated generator/backend CPUs, >=1% CPU steal, invalid/duplicate replies,
@@ -211,6 +212,57 @@ Example longer high-rate experiment, after inspecting the first results:
 sudo python3 benchmark.py run --rates 100000,250000,500000,750000,1000000 \
   --seconds 20 --repeats 4 --slo-us 2000 --max-loss-pct 0.1
 ```
+
+## Investigating CPU cost
+
+Profile a matched, unflagged rate before attributing extra CPU to the BPF program.
+Generic-XDP skb preparation/redirect, map lookups, statistics updates, and endpoint
+kernel paths are candidates, not measured explanations. The host recorder must
+cover all selected CPUs, not just the userspace loader or its assigned CPU.
+
+Run these commands **inside the Ubuntu VM**, from the Project 10 directory.
+Install a host `perf` matching the running kernel; the Docker image is unchanged:
+
+```bash
+sudo apt update
+sudo apt install -y linux-tools-common "linux-tools-$(uname -r)"
+perf --version
+python3 -m unittest -v test_benchmark.py
+```
+
+For an eight-CPU VM, capture one diagnostic pair at the same 50k rate:
+
+```bash
+mkdir -p bench-results
+profile="bench-results/cpu-profile-$(date +%Y%m%d-%H%M%S)"
+sudo perf record -a -C 0,1,2,3,4,5,6,7 -e cpu-clock:k -F 199 \
+  -g --sample-cpu --clockid mono --bpf-event -o "${profile}.data" -- \
+  python3 benchmark.py run --output "$profile" --cpus 0,1,2,3,4,5,6,7 \
+    --rates 50000 --seconds 20 --warmup 3 --repeats 1
+sudo python3 benchmark.py profile-report "$profile" --data "${profile}.data"
+cat "$profile/r1-50000-ipvs/perf-kernel.txt"
+cat "$profile/r1-50000-xdp/perf-kernel.txt"
+```
+
+`cpu-clock:k` samples kernel execution without requiring virtualized hardware
+PMU counters. `--bpf-event` retains BPF program metadata when available.
+`--clockid mono` is required: `profile-report` uses the recorded trial's exact
+monotonic CPU-measurement boundaries with `perf report --time`. Setup, priming,
+warmup, other modes and cleanup are excluded from each report, though they are
+present in the original recording. Older results lack these timestamps and must
+be recaptured; do not combine a recording with trials from a different run.
+
+Each `perf-kernel.txt` contains flat self samples/periods by CPU and symbol, with
+entries below 0.5% hidden to keep the first report short. The original recording
+retains call chains for follow-up analysis. Report percentages are distributions
+within that profile, **not busy core-seconds per request**; idle, profiler and
+unrelated host activity can appear. Interpret hotspots alongside that trial's
+completed-request counts, per-CPU busy costs and flags. These kernel-only profiles
+do not explain userspace time. Keep any recorder/report warnings about lost samples,
+throttling or unresolved symbols; an incomplete profile is not proof of absence.
+Profiling adds overhead, so use the earlier unprofiled repeats as the performance
+baseline. No forwarding changes, global sysctl changes or extra container
+capabilities are introduced by this workflow.
 
 ## Cleanup
 

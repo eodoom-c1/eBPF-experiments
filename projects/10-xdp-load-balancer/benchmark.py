@@ -115,7 +115,39 @@ def cpu_cost(before, after, cpus, ticks):
         rows[name] = {**values, "busy_s": busy, "busy_pct": 100 * busy / elapsed,
                       "steal_pct": 100 * values["steal_s"] / elapsed}
     selected = sum(rows[f"cpu{cpu}"]["busy_s"] for cpu in cpus)
-    return {"window_s": elapsed, "selected_busy_s": selected, "per_cpu": rows}
+    return {"window_start_ns": before[0], "window_end_ns": after[0], "window_s": elapsed,
+            "selected_busy_s": selected, "per_cpu": rows}
+
+
+def write_cpu_profiles(output, recording):
+    """<summary>Filter a host perf recording to each trial's CLOCK_MONOTONIC measurement window.</summary>"""
+    trials = sorted(output.glob("r*-*/trial.json"))
+    if not trials:
+        raise ValueError(f"No trial.json files found under {output}")
+    for path in trials:
+        result = json.loads(path.read_text(encoding="utf-8"))
+        cpu = result["cpu"]
+        if "window_start_ns" not in cpu or "window_end_ns" not in cpu:
+            raise ValueError(f"{path} lacks profile timestamps; rerun with the updated harness")
+        start, end = cpu["window_start_ns"], cpu["window_end_ns"]
+        if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start < end:
+            raise ValueError(f"Invalid measurement timestamps in {path}")
+        window = ",".join(f"{stamp // 1_000_000_000}.{stamp % 1_000_000_000:09d}"
+                          for stamp in (start, end))
+        report = path.with_name("perf-kernel.txt")
+        with report.open("w", encoding="utf-8") as stream:
+            stream.write(f"# Measurement window: {window}; "
+                         f"completed requests: {result['traffic']['received']}\n")
+            stream.flush()
+            try:
+                subprocess.run([
+                    "perf", "report", "--input", str(recording), "--stdio", "--no-children",
+                    "--call-graph", "none", "--sort", "cpu,symbol", "--show-nr-samples",
+                    "--show-total-period", "--percent-limit", "0.5", "--time", window,
+                ], stdout=stream, stderr=subprocess.STDOUT, text=True, check=True, timeout=60)
+            except subprocess.CalledProcessError as error:
+                raise RuntimeError(f"perf report failed; inspect {report}") from error
+        print(f"Kernel profile: {report}")
 
 
 def udp_stats(text):
@@ -464,11 +496,14 @@ def write_summary(output, results, arguments):
 
 
 def main():
-    """<summary>Run only an explicitly requested benchmark or narrowly owned crash cleanup.</summary>"""
+    """<summary>Run requested benchmarks, read-only profile reports, or narrowly owned crash cleanup.</summary>"""
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action", required=True)
     removal = actions.add_parser("cleanup")
     removal.add_argument("trial", type=Path)
+    profiles = actions.add_parser("profile-report")
+    profiles.add_argument("output", type=Path, help="Results directory from the recorded benchmark")
+    profiles.add_argument("--data", type=Path, required=True, help="Host perf recording with --clockid mono")
     experiment = actions.add_parser("run")
     experiment.add_argument("--image", default="p10-benchmark:local")
     experiment.add_argument("--output", type=Path)
@@ -486,6 +521,11 @@ def main():
     args = parser.parse_args()
     if sys.platform != "linux" or os.geteuid() != 0 or Path("/.dockerenv").exists():
         raise RuntimeError("Run with sudo on the specter Linux VM itself, not inside a container")
+    if args.action == "profile-report":
+        if shutil.which("perf") is None:
+            raise RuntimeError("Missing host command: perf")
+        write_cpu_profiles(args.output, args.data)
+        return 0
     for executable in ("docker", "ip"):
         if shutil.which(executable) is None:
             raise RuntimeError(f"Missing host command: {executable}")
