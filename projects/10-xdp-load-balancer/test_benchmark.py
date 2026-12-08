@@ -3,7 +3,7 @@
 
 import unittest
 
-from benchmark import COUNT_FIELDS, aggregate, cpu_cost, cpu_mask, qualify, quantile, udp_stats
+from benchmark import COUNT_FIELDS, aggregate, cpu_cost, cpu_mask, cpu_roles, qualify, quantile, udp_stats
 
 
 def worker(histogram, sent=None, **changes):
@@ -50,6 +50,44 @@ class BenchmarkTests(unittest.TestCase):
         """<summary>Logical CPUs above 31 must not be encoded as an ungrouped/truncated mask.</summary>"""
         self.assertEqual(cpu_mask([0, 32, 63, 63]), "80000001,00000001")
         self.assertEqual(cpu_mask([64]), "1,00000000,00000000")
+
+    def test_cpu_placement_shares_only_endpoints_on_small_vms(self):
+        """<summary>Support noncontiguous two-CPU IDs without changing larger isolated layouts.</summary>"""
+        for cpus, expected in (
+            ([3, 7], {"generator": [3], "lb": [7], "a": [3], "b": [3]}),
+            ([3, 7, 9], {"generator": [3], "lb": [7], "a": [9], "b": [9]}),
+            ([3, 7, 9, 12], {"generator": [3], "lb": [7], "a": [9], "b": [12]}),
+            ([3, 7, 9, 12, 15], {"generator": [3, 7], "lb": [9], "a": [12], "b": [15]}),
+        ):
+            with self.subTest(cpus=cpus):
+                self.assertEqual(cpu_roles(cpus), expected)
+
+    def test_two_cpu_accounting_counts_shared_endpoints_once_and_excludes_lb_from_endpoint_flags(self):
+        """<summary>Deduplicate shared-CPU cost/warnings without treating a saturated LB as an endpoint.</summary>"""
+        for endpoint_busy in (40, 95):
+            with self.subTest(endpoint_busy=endpoint_busy):
+                before = (0, {name: [0] * 10 for name in ("cpu", "cpu0", "cpu1")})
+                after = (1_000_000_000, {
+                    "cpu": [endpoint_busy, 0, 100, 100 - endpoint_busy, 0, 0, 0, 0, 0, 0],
+                    "cpu0": [endpoint_busy, 0, 0, 100 - endpoint_busy, 0, 0, 0, 0, 0, 0],
+                    "cpu1": [0, 0, 100, 0, 0, 0, 0, 0, 0, 0],
+                })
+                result = {
+                    "traffic": aggregate([worker({"10": 1000})], 1),
+                    "cpu": cpu_cost(before, after, [0, 1], 100),
+                    "udp_delta": {role: {"InErrors": 0, "RcvbufErrors": 0, "SndbufErrors": 0}
+                                  for role in ("generator", "a", "b")},
+                }
+                flags = qualify(result, [0, 1], 1000)
+                self.assertAlmostEqual(result["cpu"]["selected_busy_s"], 1 + endpoint_busy / 100)
+                self.assertAlmostEqual(result["cpu"]["core_s_per_million_completed"],
+                                       (1 + endpoint_busy / 100) * 1000)
+                self.assertEqual(result["cpu"]["lb_core_s_per_million_completed"], 1000)
+                if endpoint_busy < 95:
+                    self.assertEqual(flags, [])
+                else:
+                    self.assertEqual(len(flags), 1)
+                    self.assertIn("CPU 0 >=95%", flags[0])
 
     def test_lb_loss_is_measurable_but_endpoint_drops_disqualify_an_lb_claim(self):
         """<summary>Do not discard saturation points solely because the LB dropped requests.</summary>"""

@@ -154,6 +154,16 @@ def cleanup(token):
         run(["ip", "link", "delete", "dev", name])
 
 
+def cpu_roles(cpus):
+    """<summary>Keep the LB on its own CPU, sharing endpoint CPUs only on small VMs.</summary>
+    <param name="cpus">An ordered, validated list of 2..11 distinct allowed CPU IDs.</param>
+    """
+    if len(cpus) < 4:
+        backend = cpus[2] if len(cpus) == 3 else cpus[0]
+        return {"generator": [cpus[0]], "lb": [cpus[1]], "a": [backend], "b": [backend]}
+    return {"generator": cpus[:-3], "lb": [cpus[-3]], "a": [cpus[-2]], "b": [cpus[-1]]}
+
+
 class Trial:
     """<summary>Own four private containers and their veths for exactly one mode/rate/repetition.</summary>"""
 
@@ -163,6 +173,7 @@ class Trial:
         self.mode = mode
         self.directory = directory
         self.cpus = cpus
+        self.roles = cpu_roles(cpus)
         self.token = uuid.uuid4().hex
         self.containers = {}
         self.processes = []
@@ -196,8 +207,7 @@ class Trial:
 
     def setup(self):
         """<summary>Create a Docker-bridge-free three-arm network; never change host routing/firewall/sysctls.</summary>"""
-        roles = {"generator": self.cpus[:-3], "lb": [self.cpus[-3]],
-                 "a": [self.cpus[-2]], "b": [self.cpus[-1]]}
+        roles = self.roles
         for role, cpus in roles.items():
             command = DOCKER + [
                 "run", "--detach", "--network", "none", "--userns", "host",
@@ -288,14 +298,14 @@ class Trial:
             self.loader, _ = self.spawn("lb", "lb", ["xdp_lb", "--benchmark"])
         # Serial priming gives IPVS round-robin a deterministic consecutive-port
         # order before multiple generator workers touch those same tuples.
-        self.execute("generator", "taskset", "-c", str(self.cpus[0]), "bench_io", "prime",
+        self.execute("generator", "taskset", "-c", str(roles["generator"][0]), "bench_io", "prime",
                      str(self.args.flows), "40000", str(self.args.payload))
 
     def generate(self, rate, seconds, phase, measure):
         """<summary>Synchronize native workers, sample host CPU around their full send/drain window.</summary>"""
         workers = []
         offset = 0
-        generators = self.cpus[:-3]
+        generators = self.roles["generator"]
         for index, cpu in enumerate(generators):
             flows = self.args.flows // len(generators) + int(index < self.args.flows % len(generators))
             worker_rate = rate // len(generators) + int(index < rate % len(generators))
@@ -384,6 +394,7 @@ class Trial:
 
 def qualify(result, cpus, rate):
     """<summary>Flag sender/backend capacity and measurement integrity problems, not LB loss itself.</summary>"""
+    roles = cpu_roles(cpus)
     traffic = result["traffic"]
     flags = []
     if traffic["offered_rps"] < 0.98 * rate:
@@ -393,7 +404,7 @@ def qualify(result, cpus, rate):
             flags.append(f"{key}={traffic[key]}")
     if traffic["received"] == 0:
         flags.append("no completed requests")
-    for cpu in cpus[:-3] + cpus[-2:]:
+    for cpu in sorted(set(roles["generator"] + roles["a"] + roles["b"])):
         if result["cpu"]["per_cpu"][f"cpu{cpu}"]["busy_pct"] >= 95:
             flags.append(f"generator/backend CPU {cpu} >=95% busy; possible non-LB bottleneck")
     for cpu in cpus:
@@ -406,7 +417,7 @@ def qualify(result, cpus, rate):
     received = traffic["received"]
     result["cpu"]["core_s_per_million_completed"] = (
         result["cpu"]["selected_busy_s"] * 1_000_000 / received if received else None)
-    for label, name in (("lb", f"cpu{cpus[-3]}"), ("vm", "cpu")):
+    for label, name in (("lb", f"cpu{roles['lb'][0]}"), ("vm", "cpu")):
         result["cpu"][f"{label}_core_s_per_million_completed"] = (
             result["cpu"]["per_cpu"][name]["busy_s"] * 1_000_000 / received if received else None)
     return flags
@@ -462,7 +473,9 @@ def main():
     experiment = actions.add_parser("run")
     experiment.add_argument("--image", default="p10-benchmark:local")
     experiment.add_argument("--output", type=Path)
-    experiment.add_argument("--cpus", help="Generator CPU(s), then LB, backend A, backend B; e.g. 0,1,2,3,4")
+    experiment.add_argument(
+        "--cpus", help="2..11 CPU IDs: with 2, endpoints share the first and LB uses the second; "
+        "with 3, generator/LB/shared backends; with 4+, last three are LB/A/B")
     experiment.add_argument("--rates", default="10000,50000,100000,250000,500000")
     experiment.add_argument("--seconds", type=int, default=10)
     experiment.add_argument("--warmup", type=int, default=3)
@@ -484,15 +497,21 @@ def main():
     allowed = sorted(os.sched_getaffinity(0))
     cpus = [int(value) for value in args.cpus.split(",")] if args.cpus else allowed[:5]
     args.rates = [int(value) for value in args.rates.split(",")]
-    if (not 4 <= len(cpus) <= 11 or len(cpus) != len(set(cpus)) or not set(cpus) <= set(allowed)
-            or not len(cpus) - 3 <= args.flows <= 1024
+    if (not 2 <= len(cpus) <= 11 or len(cpus) != len(set(cpus))
+            or not set(cpus) <= set(allowed)):
+        raise ValueError(
+            f"CPU placement requires 2..11 distinct allowed CPUs. "
+            f"Available ({len(allowed)}): {allowed}; selected ({len(cpus)}): {cpus}. "
+            "At least one CPU is required for endpoints and another for the LB.")
+    roles = cpu_roles(cpus)
+    if (not len(roles["generator"]) <= args.flows <= 1024
             or not 1 <= args.seconds <= 300 or not 1 <= args.warmup <= 60
             or not 1 <= args.repeats <= 20 or not 32 <= args.payload <= 1200
             or not args.rates or len(set(args.rates)) != len(args.rates)
             or any(not 1000 <= rate <= 5000000 for rate in args.rates)
             or not math.isfinite(args.slo_us) or args.slo_us <= 0
             or not math.isfinite(args.max_loss_pct) or not 0 <= args.max_loss_pct < 100):
-        raise ValueError("Invalid settings: need 4..11 distinct allowed CPUs, <=1024 flows, "
+        raise ValueError("Invalid load settings: need at least one flow per generator and <=1024 flows, "
                          "1000..5000000 PPS, 1..300 seconds, and valid thresholds")
     if not Path("/sys/module/ip_vs").exists() or not Path("/sys/module/ip_vs_rr").exists():
         raise RuntimeError("Load baseline modules first: sudo modprobe ip_vs; sudo modprobe ip_vs_rr")
@@ -508,7 +527,9 @@ def main():
         "settings": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         "kernel": platform.release(), "architecture": platform.machine(), "cpus": cpus,
         "cpu_accounting_ticks_per_second": os.sysconf("SC_CLK_TCK"),
-        "roles": {"generator": cpus[:-3], "lb": cpus[-3], "a": cpus[-2], "b": cpus[-1]},
+        "roles": {role: assigned if role == "generator" else assigned[0]
+                  for role, assigned in roles.items()},
+        "cpu_placement": "shared-endpoints" if len(cpus) < 4 else "isolated-roles",
         "cpu_model": sorted({line.split(":", 1)[1].strip()
                              for line in Path("/proc/cpuinfo").read_text().splitlines()
                              if line.startswith("model name")}),
@@ -521,6 +542,9 @@ def main():
     }
     save(output / "manifest.json", manifest)
     print(f"Results: {output}\nCPUs: {manifest['roles']}", flush=True)
+    if len(cpus) < 4:
+        print("Shared endpoint placement: generator/backend CPU costs are not fully separable. "
+              "Endpoint saturation is flagged; throughput is not isolated LB capacity.", flush=True)
     results = []
     for repetition in range(args.repeats):
         for rate in args.rates:

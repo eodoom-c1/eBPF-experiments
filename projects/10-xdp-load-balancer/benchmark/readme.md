@@ -22,7 +22,7 @@ This does not compare against a userspace proxy, native/driver XDP, or NIC line 
 ## Prerequisites and build
 
 Run on `specter` itself, not inside a container. Requires Linux 6.8+, local rootful
-Docker at `/var/run/docker.sock`, and at least **four available logical CPUs**.
+Docker at `/var/run/docker.sock`, and at least **two available logical CPUs**.
 The user running these commands must be allowed to administer this lab VM.
 Do not install Docker if it is already present; its installation is outside this harness.
 
@@ -42,6 +42,7 @@ toolchain. Debian supplies standalone `bpftool`; this avoids Ubuntu's kernel-too
 wrapper depending on the exact running Azure kernel version.
 The image includes the same XDP source/loader plus `bench_io`; nothing is published.
 Rebuild after changing C, headers, the Makefile, or Dockerfile.
+Changing only the Python harness, tests or documentation does not require an image rebuild.
 
 Focused checks, **when you choose to run them**:
 
@@ -91,9 +92,31 @@ physical host. VM CPU steal is captured and flagged.
 
 ## CPU placement and network controls
 
-By default use the first five allowed logical CPUs, or four if only four are
-available. **The last three** are LB, backend A, backend B; earlier CPUs each
-run one native generator worker. Explicit placement example for a five-vCPU VM:
+By default use up to the first five allowed logical CPUs. Placement adapts to
+the number selected:
+
+| Selected CPUs | Placement |
+|---|---|
+| 2 | First CPU: generator and both backends; second CPU: LB |
+| 3 | First CPU: generator; second CPU: LB; third CPU: both backends |
+| 4 or more | Last three CPUs: LB, backend A, backend B; earlier CPUs: generator workers |
+
+On two-CPU `specter`, the existing smoke command works without extra options.
+Explicit placement is also available:
+
+```bash
+sudo python3 benchmark.py run --cpus 0,1 --rates 10000 --seconds 2 --warmup 1 --repeats 1
+```
+
+Both modes use the same shared-endpoint placement and RPS masks. CPU 0's cost
+combines generation, backend application work and their kernel paths; it is
+counted **once**, not once per container. CPU 1 still provides a separate LB
+CPU-cost estimate. Near-saturation of the shared endpoint CPU is flagged once.
+This permits matched-load CPU/RTT comparisons, but endpoint contention can limit
+throughput before the LB. Do not interpret that ceiling as isolated LB capacity.
+Start with the smoke run and inspect flags before increasing rates.
+
+Explicit placement example for a five-vCPU VM:
 
 ```bash
 sudo python3 benchmark.py run --cpus 0,1,2,3,4
@@ -101,7 +124,8 @@ sudo python3 benchmark.py run --cpus 0,1,2,3,4
 
 Here CPUs 0/1 generate and receive, CPU 2 handles LB RX, and CPUs 3/4 handle the
 backends. Choose distinct physical cores where VM topology exposes them;
-`manifest.json` records visible SMT sibling groups. CPUs are pinned, **not
+`manifest.json` records the role map, shared/isolated placement and visible SMT
+sibling groups. CPUs are pinned, **not
 reserved** against unrelated host processes, and no CPU quota is imposed.
 
 Every owned veth has TX checksum offload, GRO, GSO and TSO disabled/verified,
@@ -173,7 +197,7 @@ still need investigation; clean flags are not proof that the LB is the bottlenec
 `highest_tested_qualifying_rps` requires every repeat at that rate to be unflagged,
 loss <=0.1%, and p99 upper bound <=1000us by default. It is the highest **tested**
 passing point, not measured maximum capacity. If all rates pass, increase the
-sweep; if the generator/backends saturate first, address those limits before
+sweep; if the generator/backends saturate first, lower the offered rate or address those limits before
 claiming an XDP benefit. Generic XDP can lose to IPVS.
 
 Example longer high-rate experiment, after inspecting the first results:
