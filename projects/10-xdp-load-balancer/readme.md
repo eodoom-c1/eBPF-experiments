@@ -9,6 +9,10 @@ The new concepts are bidirectional packet rewriting, checksum deltas, redirect,
 flow affinity under concurrency, manual backend state, and failure policy.
 Projects 7 and 9 are not prerequisites.
 
+For a **millions-of-packets, Docker-backed IPVS/NAT versus XDP comparison** on
+`specter`, use the separate [benchmark instructions](benchmark/readme.md).
+The Python traffic checker below is for correctness, not throughput.
+
 ## Topology and packet path
 
 ```text

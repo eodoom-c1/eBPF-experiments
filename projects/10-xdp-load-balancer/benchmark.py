@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""<summary>Compare container-backed IPVS/NAT and generic XDP on one Linux VM.</summary>"""
+
+import argparse
+from collections import Counter
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+import uuid
+
+from lab import MARKER, PORTS, disable_offloads
+
+ROOT = Path(__file__).resolve().parent
+DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
+LABEL = "ebpf.project10.benchmark"
+COUNT_FIELDS = (
+    "sent", "received", "duplicates", "invalid",
+    "tx_drops", "missed_schedule", "rtt_sum_ns", "rtt_overflow",
+)
+
+
+def run(arguments):
+    """<summary>Run an exact command; retain stderr and fail on nonzero exit.</summary>"""
+    return subprocess.run(arguments, text=True, capture_output=True, check=True, timeout=60).stdout
+
+
+def save(path, value):
+    """<summary>Persist a complete JSON artifact before proceeding to another trial.</summary>"""
+    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+
+
+def cpu_mask(cpus):
+    """<summary>Encode arbitrary logical CPU IDs in the kernel's comma-separated hex mask.</summary>"""
+    value = format(sum(1 << cpu for cpu in set(cpus)), "x")
+    groups = []
+    while value:
+        groups.append(value[-8:])
+        value = value[:-8]
+    return ",".join(reversed(groups))
+
+
+def quantile(histogram, overflow, percent):
+    """<summary>Return a nearest-rank microsecond exclusive upper bound, or None above one second.</summary>"""
+    count = sum(histogram.values()) + overflow
+    if count == 0:
+        return None
+    rank = (count * percent + 99) // 100
+    cumulative = 0
+    for bucket, weight in sorted(histogram.items()):
+        cumulative += weight
+        if cumulative >= rank:
+            return bucket + 1
+    return None
+
+
+def aggregate(workers, duration):
+    """<summary>Merge raw worker counts/histograms; never average independently calculated percentiles.</summary>"""
+    counts = {field: sum(worker[field] for worker in workers) for field in COUNT_FIELDS}
+    histogram = Counter()
+    for worker in workers:
+        histogram.update({int(bucket): count for bucket, count in worker["histogram_us"].items()})
+    received = counts["received"]
+    sent = counts["sent"]
+    if received > sent or sum(histogram.values()) + counts["rtt_overflow"] != received:
+        raise RuntimeError("Inconsistent native generator counts/histogram")
+    return {
+        **counts,
+        "offered_rps": sent / duration,
+        "delivered_rps": received / duration,
+        "loss_pct": 100 * (sent - received) / sent if sent else None,
+        "mean_rtt_us": counts["rtt_sum_ns"] / received / 1000 if received else None,
+        **{f"p{percent}_upper_us": quantile(histogram, counts["rtt_overflow"], percent)
+           for percent in (50, 95, 99)},
+    }
+
+
+def read_cpu():
+    """<summary>Read VM-wide CPU accounting, including kernel/softirq work outside container cgroups.</summary>"""
+    values = {}
+    for line in Path("/proc/stat").read_text().splitlines():
+        fields = line.split()
+        if fields and re.fullmatch(r"cpu\d*", fields[0]):
+            values[fields[0]] = [int(value) for value in fields[1:]]
+    return time.monotonic_ns(), values
+
+
+def cpu_cost(before, after, cpus, ticks):
+    """<summary>Exclude idle, iowait and steal from busy time; guest fields are already included in user/nice.</summary>"""
+    elapsed = (after[0] - before[0]) / 1e9
+    if elapsed <= 0 or ticks <= 0:
+        raise RuntimeError("Invalid host CPU sample interval")
+    rows = {}
+    for name in ["cpu"] + [f"cpu{cpu}" for cpu in cpus]:
+        delta = [right - left for left, right in zip(before[1][name], after[1][name])]
+        if len(delta) < 8 or any(value < 0 for value in delta):
+            raise RuntimeError(f"CPU accounting changed/reset during trial: {name}")
+        values = {
+            "user_s": (delta[0] + delta[1]) / ticks,
+            "system_s": delta[2] / ticks,
+            "irq_s": delta[5] / ticks,
+            "softirq_s": delta[6] / ticks,
+            "steal_s": delta[7] / ticks,
+        }
+        busy = sum(values[field] for field in ("user_s", "system_s", "irq_s", "softirq_s"))
+        rows[name] = {**values, "busy_s": busy, "busy_pct": 100 * busy / elapsed,
+                      "steal_pct": 100 * values["steal_s"] / elapsed}
+    selected = sum(rows[f"cpu{cpu}"]["busy_s"] for cpu in cpus)
+    return {"window_s": elapsed, "selected_busy_s": selected, "per_cpu": rows}
+
+
+def udp_stats(text):
+    """<summary>Parse the UDP header/value pair from a namespace's procfs SNMP counters.</summary>"""
+    rows = [line.split()[1:] for line in text.splitlines() if line.startswith("Udp:")]
+    if len(rows) != 2 or len(rows[0]) != len(rows[1]):
+        raise RuntimeError("Missing or malformed /proc/net/snmp UDP counters")
+    return dict(zip(rows[0], map(int, rows[1])))
+
+
+def temporary_links(token):
+    """<summary>Derive only this trial's three temporary host-side veth names.</summary>"""
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("Invalid benchmark ownership token")
+    return [f"p10{token[:8]}{index}" for index in range(3)]
+
+
+def cleanup(token):
+    """<summary>Remove exact owned container IDs and any validated temporary host veth remnants.</summary>"""
+    links = temporary_links(token)
+    ids = run(DOCKER + ["ps", "-aq", "--no-trunc", "--filter", f"label={LABEL}={token}"]).split()
+    if ids:
+        inspected = json.loads(run(DOCKER + ["inspect", "--type", "container", *ids]))
+        for item in inspected:
+            if item["Config"]["Labels"].get(LABEL) != token or item["Id"] not in ids:
+                raise RuntimeError("Cleanup refused a container without this trial's ownership label")
+        run(DOCKER + ["rm", "--force", *ids])
+    for index, name in enumerate(links):
+        if not Path(f"/sys/class/net/{name}").exists():
+            continue
+        item = json.loads(run(["ip", "-j", "-details", "link", "show", "dev", name]))[0]
+        if (item.get("ifalias") != f"p10-bench:{token}"
+                or item.get("address") != PORTS[index][4]
+                or item.get("linkinfo", {}).get("info_kind") != "veth"):
+            raise RuntimeError(f"Cleanup refused unrecognized temporary link {name}")
+        run(["ip", "link", "delete", "dev", name])
+
+
+class Trial:
+    """<summary>Own four private containers and their veths for exactly one mode/rate/repetition.</summary>"""
+
+    def __init__(self, arguments, mode, directory, cpus):
+        """<summary>Persist the ownership token before the first resource-creating command.</summary>"""
+        self.args = arguments
+        self.mode = mode
+        self.directory = directory
+        self.cpus = cpus
+        self.token = uuid.uuid4().hex
+        self.containers = {}
+        self.processes = []
+        self.files = []
+        self.loader = None
+        directory.mkdir()
+        save(directory / "resources.json", {"token": self.token, "label": LABEL})
+
+    def execute(self, role, *arguments):
+        """<summary>Execute only in an immutable container ID created for this trial.</summary>"""
+        return run(DOCKER + ["exec", self.containers[role]["Id"], *arguments])
+
+    def spawn(self, role, name, arguments):
+        """<summary>Capture one owned Docker-exec helper's output without pipe-buffer deadlocks.</summary>"""
+        path = self.directory / f"{name}.log"
+        stream = path.open("w", encoding="utf-8")
+        self.files.append(stream)
+        process = subprocess.Popen(
+            DOCKER + ["exec", "-i", self.containers[role]["Id"], *arguments],
+            stdin=subprocess.PIPE, stdout=stream, stderr=subprocess.STDOUT, text=True,
+        )
+        self.processes.append(process)
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError(f"{name} exited before readiness; inspect {path}")
+            if "READY" in path.read_text(encoding="utf-8").splitlines():
+                return process, path
+            time.sleep(0.05)
+        raise RuntimeError(f"{name} never became ready; inspect {path}")
+
+    def setup(self):
+        """<summary>Create a Docker-bridge-free three-arm network; never change host routing/firewall/sysctls.</summary>"""
+        roles = {"generator": self.cpus[:-3], "lb": [self.cpus[-3]],
+                 "a": [self.cpus[-2]], "b": [self.cpus[-1]]}
+        for role, cpus in roles.items():
+            command = DOCKER + [
+                "run", "--detach", "--network", "none", "--userns", "host",
+                "--name", f"p10bench-{self.token[:12]}-{role}",
+                "--label", f"{LABEL}={self.token}", "--cap-drop", "ALL", "--cap-add", "NET_ADMIN",
+                "--cpuset-cpus", ",".join(map(str, cpus)), "--ulimit", "nofile=4096:4096",
+            ]
+            if role == "lb":
+                command += ["--cap-add", "BPF",
+                            "--security-opt", "seccomp=unconfined",
+                            "--sysctl", f"net.ipv4.ip_forward={int(self.mode == 'ipvs')}"]
+            command += [self.args.image]
+            if role in ("a", "b"):
+                command += ["bench_io", "server"]
+            identifier = run(command).strip()
+            self.containers[role] = json.loads(
+                run(DOCKER + ["inspect", "--type", "container", identifier]))[0]
+            save(self.directory / "containers.json",
+                 {key: value["Id"] for key, value in self.containers.items()})
+            if not self.containers[role]["State"]["Running"]:
+                raise RuntimeError(f"Container {role} exited during startup")
+            if role == "generator" and not (self.directory.parent / "image-runtime.json").exists():
+                save(self.directory.parent / "image-runtime.json", {
+                    "image_id": self.args.image,
+                    "binary_sha256": self.execute(
+                        role, "sha256sum", "/usr/local/bin/xdp_lb", "/usr/local/bin/bench_io"),
+                    "runtime_packages": self.execute(
+                        role, "dpkg-query", "-W", "libc6", "libbpf1", "iproute2",
+                        "ethtool", "ipvsadm", "util-linux"),
+                })
+
+        link_settings = []
+        for index, ((_, name, host_ip, peer_ip, mac), role) in enumerate(
+                zip(PORTS, ("generator", "a", "b"))):
+            temporary = temporary_links(self.token)[index]
+            if Path(f"/sys/class/net/{temporary}").exists() or Path(f"/sys/class/net/{temporary}p").exists():
+                raise RuntimeError(f"Temporary veth name already exists: {temporary}")
+            run(["ip", "link", "add", temporary, "address", mac, "alias", f"p10-bench:{self.token}",
+                 "type", "veth", "peer", "name", temporary + "p"])
+            run(["ip", "link", "set", temporary + "p", "netns",
+                 str(self.containers[role]["State"]["Pid"])])
+            run(["ip", "link", "set", temporary, "netns",
+                 str(self.containers["lb"]["State"]["Pid"])])
+            peer_mac = mac[:-2] + "02"
+            for target, old, device, address, hardware, rx_cpus in (
+                ("lb", temporary, name, host_ip, mac, roles["lb"]),
+                (role, temporary + "p", "eth0", peer_ip, peer_mac, roles[role]),
+            ):
+                self.execute(target, "ip", "link", "set", old, "name", device)
+                self.execute(target, "ip", "link", "set", device,
+                             "address", hardware, "alias", MARKER, "mtu", "1500")
+                disable_offloads(DOCKER + ["exec", self.containers[target]["Id"]], device)
+                self.execute(target, "ip", "address", "add", address, "dev", device)
+                self.execute(target, "ip", "link", "set", "lo", "up")
+                self.execute(target, "ip", "link", "set", device, "up")
+                # sysfs is namespace-tagged at mount time. Mount it only in a
+                # short-lived private mount namespace, not read-write in Docker.
+                mask = cpu_mask(rx_cpus)
+                run(["nsenter", "--target", str(self.containers[target]["State"]["Pid"]), "--net",
+                     "unshare", "--mount", "--propagation", "private", "sh", "-ec",
+                     'mount -t sysfs sysfs /sys; printf "%s" "$1" > '
+                     '"/sys/class/net/$2/queues/rx-0/rps_cpus"',
+                     "sh", mask, device])
+                actual = self.execute(target, "cat", f"/sys/class/net/{device}/queues/rx-0/rps_cpus").strip()
+                if int(actual.replace(",", ""), 16) != int(mask.replace(",", ""), 16):
+                    raise RuntimeError(f"RPS mask did not stick on {target}/{device}")
+                link_settings.append({"role": target, "device": device, "rps_cpus": actual,
+                                      "offloads": self.execute(target, "ethtool", "-k", device)})
+            gateway = host_ip.split("/")[0]
+            self.execute(role, "ip", "route", "add", "default", "via", gateway)
+            self.execute(role, "ip", "neigh", "replace", gateway, "lladdr", mac,
+                         "nud", "permanent", "dev", "eth0")
+            self.execute("lb", "ip", "neigh", "replace", peer_ip.split("/")[0],
+                         "lladdr", peer_mac, "nud", "permanent", "dev", name)
+        self.execute("lb", "ip", "address", "add", "198.18.0.100/32", "dev", "p10-front")
+        self.execute("generator", "ip", "neigh", "replace", "198.18.0.100",
+                     "lladdr", PORTS[0][4], "nud", "permanent", "dev", "eth0")
+        save(self.directory / "links.json", link_settings)
+        for role in ("a", "b"):
+            if "READY" not in run(DOCKER + ["logs", self.containers[role]["Id"]]).splitlines():
+                raise RuntimeError(f"Backend {role} failed to become ready")
+        if self.mode == "ipvs":
+            self.execute("lb", "ipvsadm", "-A", "-u", "198.18.0.100:9090", "-s", "rr")
+            for address in ("198.18.1.2:9090", "198.18.2.2:9090"):
+                self.execute("lb", "ipvsadm", "-a", "-u", "198.18.0.100:9090",
+                             "-r", address, "-m")
+        else:
+            self.loader, _ = self.spawn("lb", "lb", ["xdp_lb", "--benchmark"])
+        # Serial priming gives IPVS round-robin a deterministic consecutive-port
+        # order before multiple generator workers touch those same tuples.
+        self.execute("generator", "taskset", "-c", str(self.cpus[0]), "bench_io", "prime",
+                     str(self.args.flows), "40000", str(self.args.payload))
+
+    def generate(self, rate, seconds, phase, measure):
+        """<summary>Synchronize native workers, sample host CPU around their full send/drain window.</summary>"""
+        workers = []
+        offset = 0
+        generators = self.cpus[:-3]
+        for index, cpu in enumerate(generators):
+            flows = self.args.flows // len(generators) + int(index < self.args.flows % len(generators))
+            worker_rate = rate // len(generators) + int(index < rate % len(generators))
+            process, path = self.spawn("generator", f"{phase}-{index}", [
+                "taskset", "-c", str(cpu), "bench_io", "client", str(flows), str(40000 + offset),
+                str(worker_rate), str(seconds), str(self.args.payload),
+            ])
+            workers.append((process, path))
+            offset += flows
+        udp_before = {role: udp_stats(self.execute(role, "cat", "/proc/net/snmp"))
+                      for role in ("generator", "a", "b")} if measure else {}
+        before = read_cpu() if measure else None
+        started = time.monotonic_ns() + 100_000_000
+        for process, _ in workers:
+            process.stdin.write(f"{started}\n")
+            process.stdin.flush()
+        for process, path in workers:
+            if process.wait(timeout=seconds + 5) != 0:
+                raise RuntimeError(f"Native generator failed; inspect {path}")
+        after = read_cpu() if measure else None
+        raw = [json.loads(path.read_text(encoding="utf-8").splitlines()[-1]) for _, path in workers]
+        result = {"workers": raw, "traffic": aggregate(raw, seconds)}
+        if measure:
+            result["cpu"] = cpu_cost(before, after, self.cpus, os.sysconf("SC_CLK_TCK"))
+            result["udp_delta"] = {}
+            for role, previous in udp_before.items():
+                latest = udp_stats(self.execute(role, "cat", "/proc/net/snmp"))
+                delta = {key: latest[key] - value for key, value in previous.items()}
+                if any(value < 0 for value in delta.values()):
+                    raise RuntimeError("Namespace UDP accounting reset during trial")
+                result["udp_delta"][role] = delta
+        return result
+
+    def close(self):
+        """<summary>Ask the owned XDP loader to detach, then clean only this trial even on failure.</summary>"""
+        errors = []
+        if self.loader is not None:
+            try:
+                if self.loader.poll() is None:
+                    self.loader.stdin.write("quit\n")
+                    self.loader.stdin.flush()
+                if self.loader.wait(timeout=10) != 0:
+                    errors.append("XDP loader failed; inspect lb.log")
+            except (OSError, subprocess.TimeoutExpired) as error:
+                errors.append(f"XDP shutdown failed: {error}")
+        for role in ("a", "b"):
+            if role not in self.containers:
+                continue
+            identifier = self.containers[role]["Id"]
+            try:
+                run(DOCKER + ["stop", "--time", "3", identifier])
+                logs = subprocess.run(DOCKER + ["logs", identifier], text=True,
+                                      capture_output=True, check=True, timeout=30)
+                (self.directory / f"backend-{role}.log").write_text(
+                    logs.stdout + logs.stderr, encoding="utf-8")
+                code = int(run(DOCKER + ["inspect", "--format", "{{.State.ExitCode}}", identifier]))
+                if code != 0:
+                    errors.append(f"Backend {role} exited {code}; inspect backend-{role}.log")
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+                errors.append(f"Backend {role} shutdown failed: {detail}")
+        try:
+            cleanup(self.token)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            detail = error.stderr if isinstance(error, subprocess.CalledProcessError) else str(error)
+            errors.append(f"Resource cleanup failed: {detail}")
+        finally:
+            for process in self.processes:
+                if process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait()
+                try:
+                    process.stdin.close()
+                except OSError as error:
+                    errors.append(f"Cannot close owned helper stdin: {error}")
+            for stream in self.files:
+                stream.close()
+        if errors:
+            raise RuntimeError("; ".join(errors) +
+                               f"; recover with: sudo python3 benchmark.py cleanup {self.directory}")
+
+
+def qualify(result, cpus, rate):
+    """<summary>Flag sender/backend capacity and measurement integrity problems, not LB loss itself.</summary>"""
+    traffic = result["traffic"]
+    flags = []
+    if traffic["offered_rps"] < 0.98 * rate:
+        flags.append("generator did not reach 98% of requested rate")
+    for key in ("invalid", "duplicates", "tx_drops", "rtt_overflow"):
+        if traffic[key]:
+            flags.append(f"{key}={traffic[key]}")
+    if traffic["received"] == 0:
+        flags.append("no completed requests")
+    for cpu in cpus[:-3] + cpus[-2:]:
+        if result["cpu"]["per_cpu"][f"cpu{cpu}"]["busy_pct"] >= 95:
+            flags.append(f"generator/backend CPU {cpu} >=95% busy; possible non-LB bottleneck")
+    for cpu in cpus:
+        if result["cpu"]["per_cpu"][f"cpu{cpu}"]["steal_pct"] >= 1:
+            flags.append(f"CPU {cpu} steal >=1%; virtualization noise")
+    for role, counters in result["udp_delta"].items():
+        for field in ("InErrors", "RcvbufErrors", "SndbufErrors"):
+            if counters[field]:
+                flags.append(f"{role} UDP {field}={counters[field]}; endpoint bottleneck/error")
+    received = traffic["received"]
+    result["cpu"]["core_s_per_million_completed"] = (
+        result["cpu"]["selected_busy_s"] * 1_000_000 / received if received else None)
+    for label, name in (("lb", f"cpu{cpus[-3]}"), ("vm", "cpu")):
+        result["cpu"][f"{label}_core_s_per_million_completed"] = (
+            result["cpu"]["per_cpu"][name]["busy_s"] * 1_000_000 / received if received else None)
+    return flags
+
+
+def write_summary(output, results, arguments):
+    """<summary>Write median-of-trial comparisons and highest tested qualifying rates, never an inferred maximum.</summary>"""
+    fields = ("rate", "mode", "trials", "offered_rps", "delivered_rps", "loss_pct",
+              "p50_upper_us", "p95_upper_us", "p99_upper_us",
+              "core_s_per_million_completed", "lb_core_s_per_million_completed",
+              "vm_core_s_per_million_completed", "flagged_trials")
+    rows = []
+    passing = {"ipvs": [], "xdp": []}
+    for rate in arguments.rates:
+        for mode in ("ipvs", "xdp"):
+            group = [item for item in results if item["rate"] == rate and item["mode"] == mode]
+            row = {"rate": rate, "mode": mode, "trials": len(group),
+                   "flagged_trials": sum(bool(item["flags"]) for item in group)}
+            for field in fields[3:-1]:
+                values = [item["cpu"][field] if "core_s_per_million" in field
+                          else item["traffic"][field] for item in group]
+                row[field] = statistics.median(values) if all(value is not None for value in values) else None
+            rows.append(row)
+            if all(not item["flags"] and item["traffic"]["loss_pct"] <= arguments.max_loss_pct
+                   and item["traffic"]["p99_upper_us"] is not None
+                   and item["traffic"]["p99_upper_us"] <= arguments.slo_us for item in group):
+                passing[mode].append(rate)
+    with (output / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    save(output / "summary.json", {
+        "median_trials": rows,
+        "thresholds": {"max_loss_pct": arguments.max_loss_pct, "p99_upper_us": arguments.slo_us},
+        "highest_tested_qualifying_rps": {mode: max(rates) if rates else None for mode, rates in passing.items()},
+    })
+    print("\nMedians across repeats (RTTs are exclusive upper bounds; '-' means unavailable/>=1s):")
+    print("REQUESTED  MODE    DELIVERED/s   LOSS%   P99us    SELECTED CORE-s/Million   FLAGGED")
+    for row in rows:
+        loss = f"{row['loss_pct']:.3f}" if row["loss_pct"] is not None else "-"
+        cost = f"{row['core_s_per_million_completed']:.3f}" if row["core_s_per_million_completed"] is not None else "-"
+        print(f"{row['rate']:<10} {row['mode']:<7} {row['delivered_rps']:<13.0f} "
+              f"{loss:<7} {str(row['p99_upper_us'] or '-'):<8} {cost:<16} {row['flagged_trials']}")
+    print("Flags are in trial.json. Flagged rows do not establish an LB-only performance difference.")
+
+
+def main():
+    """<summary>Run only an explicitly requested benchmark or narrowly owned crash cleanup.</summary>"""
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    removal = actions.add_parser("cleanup")
+    removal.add_argument("trial", type=Path)
+    experiment = actions.add_parser("run")
+    experiment.add_argument("--image", default="p10-benchmark:local")
+    experiment.add_argument("--output", type=Path)
+    experiment.add_argument("--cpus", help="Generator CPU(s), then LB, backend A, backend B; e.g. 0,1,2,3,4")
+    experiment.add_argument("--rates", default="10000,50000,100000,250000,500000")
+    experiment.add_argument("--seconds", type=int, default=10)
+    experiment.add_argument("--warmup", type=int, default=3)
+    experiment.add_argument("--repeats", type=int, default=3)
+    experiment.add_argument("--flows", type=int, default=128)
+    experiment.add_argument("--payload", type=int, default=64)
+    experiment.add_argument("--slo-us", type=float, default=1000)
+    experiment.add_argument("--max-loss-pct", type=float, default=0.1)
+    args = parser.parse_args()
+    if sys.platform != "linux" or os.geteuid() != 0 or Path("/.dockerenv").exists():
+        raise RuntimeError("Run with sudo on the specter Linux VM itself, not inside a container")
+    for executable in ("docker", "ip", "nsenter", "unshare", "mount"):
+        if shutil.which(executable) is None:
+            raise RuntimeError(f"Missing host command: {executable}")
+    if args.action == "cleanup":
+        cleanup(json.loads((args.trial / "resources.json").read_text())["token"])
+        print("Removed only resources matching the selected trial's ownership token.")
+        return 0
+    allowed = sorted(os.sched_getaffinity(0))
+    cpus = [int(value) for value in args.cpus.split(",")] if args.cpus else allowed[:5]
+    args.rates = [int(value) for value in args.rates.split(",")]
+    if (not 4 <= len(cpus) <= 11 or len(cpus) != len(set(cpus)) or not set(cpus) <= set(allowed)
+            or not len(cpus) - 3 <= args.flows <= 1024
+            or not 1 <= args.seconds <= 300 or not 1 <= args.warmup <= 60
+            or not 1 <= args.repeats <= 20 or not 32 <= args.payload <= 1200
+            or not args.rates or len(set(args.rates)) != len(args.rates)
+            or any(not 1000 <= rate <= 5000000 for rate in args.rates)
+            or not math.isfinite(args.slo_us) or args.slo_us <= 0
+            or not math.isfinite(args.max_loss_pct) or not 0 <= args.max_loss_pct < 100):
+        raise ValueError("Invalid settings: need 4..11 distinct allowed CPUs, <=1024 flows, "
+                         "1000..5000000 PPS, 1..300 seconds, and valid thresholds")
+    if not Path("/sys/module/ip_vs").exists() or not Path("/sys/module/ip_vs_rr").exists():
+        raise RuntimeError("Load baseline modules first: sudo modprobe ip_vs; sudo modprobe ip_vs_rr")
+    image = json.loads(run(DOCKER + ["image", "inspect", args.image]))[0]
+    # Freeze the tag to its content-addressed image for the whole experiment.
+    args.image = image["Id"]
+    output = args.output or ROOT / "bench-results" / time.strftime("%Y%m%d-%H%M%S")
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    sources = ("benchmark.py", "lab.py", "Makefile", "xdp_lb.c", "xdp_lb.h",
+               "xdp_lb.bpf.c", "checksum_math.h", "benchmark/bench_io.c", "benchmark/Dockerfile")
+    manifest = {
+        "settings": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
+        "kernel": platform.release(), "architecture": platform.machine(), "cpus": cpus,
+        "cpu_accounting_ticks_per_second": os.sysconf("SC_CLK_TCK"),
+        "roles": {"generator": cpus[:-3], "lb": cpus[-3], "a": cpus[-2], "b": cpus[-1]},
+        "cpu_model": sorted({line.split(":", 1)[1].strip()
+                             for line in Path("/proc/cpuinfo").read_text().splitlines()
+                             if line.startswith("model name")}),
+        "thread_siblings": {cpu: Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+                           .read_text().strip() for cpu in cpus},
+        "image_id": args.image,
+        "docker_version": run(DOCKER + ["version", "--format", "{{.Server.Version}}"]).strip(),
+        "working_tree_source_sha256": {
+            name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest() for name in sources},
+    }
+    save(output / "manifest.json", manifest)
+    print(f"Results: {output}\nCPUs: {manifest['roles']}", flush=True)
+    results = []
+    for repetition in range(args.repeats):
+        for rate in args.rates:
+            modes = ("ipvs", "xdp") if repetition % 2 == 0 else ("xdp", "ipvs")
+            for mode in modes:
+                directory = output / f"r{repetition + 1}-{rate}-{mode}"
+                print(f"{directory.name}: warm {args.warmup}s, measure {args.seconds}s", flush=True)
+                trial = Trial(args, mode, directory, cpus)
+                try:
+                    trial.setup()
+                    save(directory / "warmup.json", trial.generate(rate, args.warmup, "warmup", False))
+                    result = trial.generate(rate, args.seconds, "measured", True)
+                    result.update({"mode": mode, "rate": rate, "repetition": repetition + 1})
+                    result["flags"] = qualify(result, cpus, rate)
+                    if mode == "ipvs":
+                        (directory / "ipvs.txt").write_text(
+                            trial.execute("lb", "ipvsadm", "-Ln", "--stats", "--exact"), encoding="utf-8")
+                    save(directory / "trial.json", result)
+                    results.append(result)
+                finally:
+                    trial.close()
+    write_summary(output, results, args)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("Interrupted; trial cleanup was attempted. Artifacts remain for inspection.", file=sys.stderr)
+        sys.exit(130)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError) as error:
+        print(f"Benchmark failed: {error}", file=sys.stderr)
+        if isinstance(error, subprocess.CalledProcessError) and error.stderr:
+            print(error.stderr.strip(), file=sys.stderr)
+        sys.exit(1)

@@ -9,10 +9,12 @@ LIBBPF_CFLAGS = $(shell $(PKG_CONFIG) --cflags libbpf)
 LIBBPF_LIBS = $(shell $(PKG_CONFIG) --libs libbpf)
 MULTIARCH = $(shell $(CC) -dumpmachine)
 
-.PHONY: all check clean
+.PHONY: all benchmark check clean
 .DELETE_ON_ERROR:
 
 all: $(OUTPUT)/xdp_lb
+
+benchmark: all $(OUTPUT)/bench_io
 
 $(OUTPUT):
 	mkdir -p $@
@@ -32,9 +34,12 @@ $(OUTPUT)/xdp_lb: xdp_lb.c xdp_lb.h $(OUTPUT)/xdp_lb.skel.h
 $(OUTPUT)/checksum_test: checksum_test.c checksum_math.h xdp_lb.h | $(OUTPUT)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $< -o $@ $(LDFLAGS)
 
+$(OUTPUT)/bench_io: benchmark/bench_io.c xdp_lb.h | $(OUTPUT)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -std=gnu11 -Wall -Wextra -Werror $< -o $@ $(LDFLAGS)
+
 check: $(OUTPUT)/checksum_test
 	./$(OUTPUT)/checksum_test
 
 clean:
 	$(RM) $(OUTPUT)/xdp_lb $(OUTPUT)/xdp_lb.bpf.o $(OUTPUT)/xdp_lb.skel.h \
-		$(OUTPUT)/checksum_test
+		$(OUTPUT)/checksum_test $(OUTPUT)/bench_io

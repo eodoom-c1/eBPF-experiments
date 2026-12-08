@@ -287,21 +287,23 @@ static int handle_command(const char *line, struct xdp_lb_bpf *skeleton,
 }
 
 /// <summary>Runs a lab-only three-port generic-XDP load balancer with manual health controls.</summary>
-/// <param name="argc">Argument count; only --help is accepted.</param>
-/// <param name="argv">Program name and optional help request.</param>
+/// <param name="argc">Argument count; --help or --benchmark is optional.</param>
+/// <param name="argv">Benchmark mode suppresses periodic map scans but retains operator shutdown.</param>
 /// <returns>EXIT_SUCCESS after owned detachment, or EXIT_FAILURE on a reported error.</returns>
 int main(int argc, char **argv)
 {
     if (argc == 2 && strcmp(argv[1], "--help") == 0)
     {
-        printf("Usage: %s\n"
-               "Fixed Project 10 veth lab only. Commands: a|b up|drain|down, status, quit.\n",
+        printf("Usage: %s [--benchmark]\n"
+               "Fixed Project 10 veth lab only. Commands: a|b up|drain|down, status, quit.\n"
+               "--benchmark: READY after attachment; no periodic snapshots during measurement.\n",
                argv[0]);
         return EXIT_SUCCESS;
     }
-    if (argc != 1)
+    int benchmark = argc == 2 && strcmp(argv[1], "--benchmark") == 0;
+    if (argc != 1 && !benchmark)
     {
-        fprintf(stderr, "Usage: %s [--help]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--help|--benchmark]\n", argv[0]);
         return EXIT_FAILURE;
     }
     struct xdp_lb_bpf *skeleton = NULL;
@@ -394,6 +396,15 @@ int main(int argc, char **argv)
     puts("Commands: a|b up|drain|down, status, quit. Ctrl+C also detaches.");
     puts("Manual health only. Flow entries persist until restart; no live-flow remapping.");
     if (print_snapshot(skeleton, possible, buffer) != 0) goto cleanup;
+    if (benchmark)
+    {
+        puts("READY");
+        if (fflush(stdout) != 0)
+        {
+            perror("Cannot announce benchmark readiness");
+            goto cleanup;
+        }
+    }
     struct timespec last;
     if (clock_gettime(CLOCK_MONOTONIC, &last) != 0)
     {
@@ -474,7 +485,7 @@ int main(int argc, char **argv)
             status = EXIT_FAILURE;
             break;
         }
-        if (now.tv_sec - last.tv_sec >= 5)
+        if (!benchmark && now.tv_sec - last.tv_sec >= 5)
         {
             if (print_snapshot(skeleton, possible, buffer) != 0)
             {

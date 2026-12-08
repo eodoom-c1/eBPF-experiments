@@ -1,0 +1,203 @@
+# Container-backed IPVS versus generic XDP
+
+This is a **single-VM UDP forwarding experiment**, not evidence that XDP is
+automatically faster or that a production application's bottleneck is its LB.
+Both modes use our native batched echo servers and the same fixed warmed tuples.
+The existing sequential Python correctness client is not used for load.
+
+```text
+Docker generator -- veth -- Docker LB namespace -- veth -- Docker backend A
+                                   |
+                                  veth
+                                   |
+                            Docker backend B
+```
+
+All containers use `--network none`: no Docker bridge, published ports, external
+traffic, host routes, or host firewall/forwarding changes. The balancer is either
+Linux **IPVS round-robin/NAT**, or the existing **generic/SKB XDP** program.
+Both preserve client source addresses and reverse-NAT replies to the VIP.
+This does not compare against a userspace proxy, native/driver XDP, or NIC line rate.
+
+## Prerequisites and build
+
+Run on `specter` itself, not inside a container. Requires Linux 6.8+, local rootful
+Docker at `/var/run/docker.sock`, and at least **four available logical CPUs**.
+The user running these commands must be allowed to administer this lab VM.
+Do not install Docker if it is already present; its installation is outside this harness.
+
+```bash
+cd /home/ericodoom/eBPF-experiments/projects/10-xdp-load-balancer
+sudo apt update
+sudo apt install python3 iproute2 util-linux kmod
+sudo modprobe ip_vs
+sudo modprobe ip_vs_rr
+sudo docker --host unix:///var/run/docker.sock build \
+  -f benchmark/Dockerfile -t p10-benchmark:local .
+```
+
+Loading IPVS modules is host-wide and explicit; the harness does not unload them.
+Image compilation/dependencies live in a Debian 13 container build, not your host
+toolchain. Debian supplies standalone `bpftool`; this avoids Ubuntu's kernel-tools
+wrapper depending on the exact running Azure kernel version.
+The image includes the same XDP source/loader plus `bench_io`; nothing is published.
+Rebuild after changing C, headers, the Makefile, or Dockerfile.
+
+Focused checks, **when you choose to run them**:
+
+```bash
+python3 -m unittest -v test_benchmark.py
+make check
+```
+
+`make check` uses the existing host checksum-test toolchain. If not installed,
+the Docker build compiles both new native code and the loader; Python tests need
+only Python. Neither unit test command validates live BPF loading or IPVS forwarding.
+
+## First live run
+
+A short paired smoke experiment verifies setup, both forwarding modes, data
+integrity, measurement export, and cleanup before the larger sweep:
+
+```bash
+sudo python3 benchmark.py run --rates 10000 --seconds 2 --warmup 1 --repeats 1
+```
+
+Then the full experiment:
+
+```bash
+sudo python3 benchmark.py run
+```
+
+Defaults: **128 flows**, **64-byte UDP payload**, 64-message batching,
+3-second warmup, 10-second measured send phase, **three repetitions** at
+10k, 50k, 100k, 250k and 500k requests/second **per mode**. That's 30 measured
+runs and up to **54.6 million requests plus their replies**, excluding warmups.
+Actual rates may be lower; that is reported, not assumed away. Expect several
+minutes including repeated container/network setup.
+
+Each measurement has fresh containers/namespaces and LB state. Serial priming
+opens every tuple in source-port order, then warmup and measurement reuse the
+same tuples. This keeps all state below the 4096-entry XDP capacity and prevents
+IPVS scheduling order from depending on concurrent worker startup.
+Backend assignment is fixed once primed: round-robin in IPVS, parity in XDP.
+Consecutive ports balance both backends; backend namespace counters show actual
+distribution. Every priming exchange verifies payload and the translated VIP
+return endpoint before measurement begins.
+
+The order is IPVS/XDP in odd repetitions and XDP/IPVS in even repetitions.
+Keep this VM otherwise quiet; no script can eliminate noisy neighbors on its
+physical host. VM CPU steal is captured and flagged.
+
+## CPU placement and network controls
+
+By default use the first five allowed logical CPUs, or four if only four are
+available. **The last three** are LB, backend A, backend B; earlier CPUs each
+run one native generator worker. Explicit placement example for a five-vCPU VM:
+
+```bash
+sudo python3 benchmark.py run --cpus 0,1,2,3,4
+```
+
+Here CPUs 0/1 generate and receive, CPU 2 handles LB RX, and CPUs 3/4 handle the
+backends. Choose distinct physical cores where VM topology exposes them;
+`manifest.json` records visible SMT sibling groups. CPUs are pinned, **not
+reserved** against unrelated host processes, and no CPU quota is imposed.
+
+Every owned veth has TX checksum offload, GRO, GSO and TSO disabled/verified,
+MTU 1500, and explicit receive-packet-steering masks. Permanent neighbors remove
+ARP expiry from timed runs. The packet paths, masks and features are the same
+for both modes. IP forwarding is enabled **only inside the IPVS LB namespace**;
+it remains disabled inside the XDP LB namespace.
+
+Pinning the userspace LB loader would not pin forwarding work. RPS steers LB
+ingress to the LB CPU, and endpoint ingress to its assigned CPU(s). TX and other
+kernel work can still run on the sending CPU. This is why the harness samples
+**host `/proc/stat` per CPU**, including system/IRQ/softirq time, rather than only
+container/process CPU. RPS adds a common software steering cost to both modes.
+The XDP loader's `--benchmark` mode suppresses periodic map scans while retaining
+normal `quit`/signal shutdown and final counters.
+
+Containers drop all capabilities except NET_ADMIN for owned network setup; the
+LB additionally gets BPF and unconfined seccomp to load BPF. It is not a
+`--privileged` container. RPS writes use a short-lived private mount namespace
+with a namespace-correct sysfs mount; Docker's `/sys` stays read-only.
+These are trusted lab programs, not a way to run untrusted images safely.
+
+## Reading the results
+
+Results persist under `bench-results/TIMESTAMP/`:
+
+| Artifact | Meaning |
+|---|---|
+| `summary.csv`, `summary.json` | Median of trial-level throughput, loss, percentile bounds and CPU costs |
+| `manifest.json` | Parameters, kernel, CPU topology, immutable image ID and working-tree source hashes |
+| `image-runtime.json` | Actual image binary hashes and selected runtime package versions |
+| `rN-RATE-MODE/trial.json` | Raw worker histograms/counts, merged metrics, per-CPU accounting, endpoint UDP-counter deltas and flags |
+| Trial `links.json` | Verified offloads and RPS masks for all six links |
+| Trial `lb.log` / `ipvs.txt` | Final XDP diagnostics / IPVS counters (include priming and warmup) |
+| Trial `backend-*.log` | Echo-server lifecycle and cumulative counts |
+| Trial `resources.json` | Unique ownership token for interrupted-run cleanup |
+
+`offered_rps = successfully submitted requests / send-phase seconds`;
+`delivered_rps = unique valid replies / send-phase seconds`.
+Missing requests at the end of the **up-to-200ms drain** are reported as loss.
+This means "not observed by the completion cutoff", not proof of a physical
+packet drop. Duplicates never inflate success. A successful echo transaction is
+**two directional UDP packets**; request rate is not bidirectional packet rate.
+Each worker retains a received-sequence bitmap for the whole run, with echoed
+timestamps for RTT: old missing requests do not consume/reuse a pending-flow
+ring or make late replies indistinguishable from duplicates. Bitmap memory is
+bounded by the configured request budget (about 0.63MB for five million requests).
+
+RTT is application-observed round trip, including batching, sender/receiver
+scheduling, and both endpoint stacks, **not isolated LB or NIC latency**.
+Microsecond histograms are merged with their actual weights before calculating
+nearest-rank p50/p95/p99 exclusive upper bounds. Values >=1 second are overflow,
+never a fabricated 1-second p99. The summary takes medians of trial percentiles;
+it is not a pooled cross-trial percentile.
+
+CPU costs are **busy core-seconds per million completed requests**, for selected
+role CPUs, the LB CPU, and the whole VM separately. Busy excludes idle, iowait
+and steal. The host sampling window includes the synchronized start lead,
+send phase, bounded drain, and native result reporting. Its actual duration is
+saved. All work on sampled CPUs counts, including unrelated background work;
+the LB-CPU number is a placement-based estimate, not exact function attribution.
+
+Flags identify an achieved offered rate below 98% of target, endpoint UDP errors,
+near-saturated generator/backend CPUs, >=1% CPU steal, invalid/duplicate replies,
+and RTT overflow. **Flagged points cannot establish
+an LB-only speedup.** RPS/global softnet congestion or another VM limitation may
+still need investigation; clean flags are not proof that the LB is the bottleneck.
+
+`highest_tested_qualifying_rps` requires every repeat at that rate to be unflagged,
+loss <=0.1%, and p99 upper bound <=1000us by default. It is the highest **tested**
+passing point, not measured maximum capacity. If all rates pass, increase the
+sweep; if the generator/backends saturate first, address those limits before
+claiming an XDP benefit. Generic XDP can lose to IPVS.
+
+Example longer high-rate experiment, after inspecting the first results:
+
+```bash
+sudo python3 benchmark.py run --rates 100000,250000,500000,750000,1000000 \
+  --seconds 20 --repeats 4 --slo-us 2000 --max-loss-pct 0.1
+```
+
+## Cleanup
+
+Normal completion, errors and Ctrl+C attempt cleanup. No container/image prune,
+host process-name kill, global sysctl update, or removal of another lab is used.
+The loader quits/detaches before the backend containers stop. Only exact
+containers carrying the current trial's random ownership label and validated
+temporary veth remnants are removed.
+
+SIGKILL, a host crash or Docker outage can prevent cleanup. For a specific
+leftover trial, use its **actual printed path**, for example:
+
+```bash
+sudo python3 benchmark.py cleanup \
+  bench-results/20260720-120000/r1-10000-ipvs
+```
+
+The helper validates ownership and does not kill unrelated containers. Result
+files and the locally built image are retained deliberately.
